@@ -1189,6 +1189,21 @@
           assertion = !cfg.pamDiagnostics.warnUnproxiedSsh || cfg.pamDiagnostics.enable;
           message = "tartarus.sudo-auth-proxy.pamDiagnostics.warnUnproxiedSsh requires pamDiagnostics.enable = true.";
         }
+        # A `configDirGroup` that is not a declared group cannot be resolved by
+        # `systemd-tmpfiles`, which then leaves `/etc/sudo-auth-proxy` owned by
+        # `root:<group-as-written>` or `root:root` at 0750. The symptom is
+        # runtime-only: the PAM helper (running as the invoking user) fails with
+        # `PermissionError: [Errno 13] ... config.toml`. Fail at build time
+        # instead. `root` is exempt because it always exists and is the default.
+        (mkIf (cfg.configDirGroup != "root") {
+          assertion = builtins.hasAttr cfg.configDirGroup config.users.groups;
+          message = ''
+            tartarus.sudo-auth-proxy.configDirGroup = "${cfg.configDirGroup}" is
+            not a declared group (users.groups). The PAM helper runs as the
+            invoking user and needs to traverse /etc/sudo-auth-proxy, so set
+            configDirGroup to a group that login user is a member of.
+          '';
+        })
       ];
 
       # `pam_exec.so` runs this PAM helper as the invoking user, which must be

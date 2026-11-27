@@ -103,9 +103,12 @@ in {
         port = 65001;
         # The PAM helper runs as the invoking (guest login) user, so give the
         # config directory to that user's group instead of the world (doc §9.2;
-        # mode stays 0750). The guest account is always "user" (build.nix), whose
-        # group is also "user".
-        configDirGroup = user;
+        # mode stays 0750). The guest account is always "user" (build.nix), and
+        # its group is "users" (base.nix), not "user": tmpfiles cannot resolve a
+        # nonexistent group and would leave the directory root-owned, making the
+        # helper fail with EACCES. `g.user` in build.nix carries only `name` and
+        # `home`, so the group is spelled out here rather than derived.
+        configDirGroup = "users";
         # Timeouts: the first frame is the immediate `auth_pending` ack, bounded
         # by recvTimeout (short, so a stale socket still fast-fails); the human
         # decision is bounded by decisionTimeout (audit A2).

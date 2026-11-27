@@ -24,6 +24,12 @@
     ;
   g = tartarusGuest;
 
+  # Primary group of the guest login user (`users.users.user.group`, set below).
+  # Named once here because `systemd-tmpfiles` cannot resolve a group that does
+  # not exist: the entry would be dropped or leave the directory `root:root`,
+  # and the unprivileged user could no longer traverse it.
+  loginGroup = "users";
+
   # This Mac's Nix store volume is case-insensitive APFS. ncurses' terminfo
   # tree has directories that differ only by case (a top-level "X" bucket and a
   # separate "x" bucket) -- fine on the case-sensitive Linux builder that
@@ -227,12 +233,28 @@ in {
       # and be `0700` -- a root-owned 0755 (or root-owned 0700) directory makes
       # every `RemoteForward` fail, loudly, because the host sets
       # `ExitOnForwardFailure=yes`. Only created for guests that request the
-      # client.
+      # client. The *group* must be a declared one (`loginGroup`, i.e. `users`):
+      # `systemd-tmpfiles` cannot resolve a bogus group name.
       systemd.tmpfiles.rules =
         optional (g.services.sudoAuthProxy or false)
-        "d /run/sudo-auth-proxy 0700 ${g.user.name} ${g.user.name} -"
+        "d /run/sudo-auth-proxy 0700 ${g.user.name} ${loginGroup} -"
         ++ optional (g.services.sshAgentProxy or false)
-        "d /run/ssh-agent-proxy 0700 ${g.user.name} ${g.user.name} -";
+        "d /run/ssh-agent-proxy 0700 ${g.user.name} ${loginGroup} -";
+
+      # Fail at evaluation time, not at the first `sudo` prompt, if the login
+      # group above is not declared: tmpfiles would then drop or mis-own the
+      # runtime directory and the unprivileged user could not reach the
+      # forwarded socket.
+      assertions =
+        optional ((g.services.sudoAuthProxy or false) || (g.services.sshAgentProxy or false)) {
+          assertion = builtins.hasAttr loginGroup config.users.groups;
+          message = ''
+            tartarus guest: login group "${loginGroup}" of ${g.user.name} is not
+            a declared group (users.groups). /run/sudo-auth-proxy and
+            /run/ssh-agent-proxy are owned by that group and every SSH
+            RemoteForward needs systemd-tmpfiles to resolve it.
+          '';
+        };
 
       # `security.sudo.extraConfig` is appended as the *tail* of the generated
       # `/etc/sudoers` (this nixpkgs emits no `@includedir`; verified in
