@@ -284,6 +284,37 @@ def test_resolve_peer_mofos_uses_name(
     assert (display, identity) == ("dev", "dev")
 
 
+def test_lookup_ad_hoc_template_reads_conf_and_registry(
+    sap: types.ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ad-hoc container resolves to the template its registry entry names."""
+    conf_dir = tmp_path / "nixos-containers"
+    conf_dir.mkdir()
+    (conf_dir / "judo.conf").write_text(
+        "HOST_ADDRESS=10.201.0.1\nLOCAL_ADDRESS = 10.201.0.150\n"
+    )
+    (conf_dir / "nameless.conf").write_text("LOCAL_ADDRESS=10.201.0.151\n")
+    state_dir = tmp_path / "state" / "tartarus"
+    state_dir.mkdir(parents=True)
+    (state_dir / "instances.toml").write_text(
+        'version = 1\n\n[[instance]]\nname = "judo"\n'
+        'template = "dev"\nkind = "container"\n\n'
+        '[[instance]]\nname = "nameless"\nkind = "container"\n'
+    )
+    monkeypatch.setattr(sap, "CONTAINERS_CONF_DIR", str(conf_dir))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    assert sap._lookup_ad_hoc_template("10.201.0.150") == ("judo", "dev")
+    # An in-place rewrite of the same length must still invalidate the cache.
+    (conf_dir / "judo.conf").write_text("LOCAL_ADDRESS=10.201.0.152\n")
+    assert sap._lookup_ad_hoc_template("10.201.0.152") == ("judo", "dev")
+    assert sap._lookup_ad_hoc_template("10.201.0.150") is None
+    # No `template` in the registry: the user-chosen instance name is not an
+    # identity, so the peer stays unresolved.
+    assert sap._lookup_ad_hoc_template("10.201.0.151") is None
+    assert sap._lookup_ad_hoc_template("10.201.0.7") is None
+
+
 # --- 7. merge upstream resolution ------------------------------------------
 
 

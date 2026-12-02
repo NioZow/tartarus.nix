@@ -1827,6 +1827,145 @@ def _cert_common_name(cert: dict) -> Optional[str]:
     return subject.get("commonName")
 
 
+# Ad-hoc container instances (`tartarus start <template> --name <instance>`) get
+# an ephemeral id, so the Nix-generated `vm_by_ip` map -- built from *declared*
+# guests only -- has no entry for them and their peer would never match a
+# `match.machine` rule. The generated `/etc/nixos-containers/<name>.conf` files
+# are the authoritative address list for the containers that actually exist on
+# the host, so they are joined with the instance registry to recover the
+# template a peer belongs to.
+CONTAINERS_CONF_DIR = "/etc/nixos-containers"
+# Rebuilt when the per-file stamps below change, and in any case after this long,
+# so a pathological stamp collision cannot pin a stale map for the whole process.
+AD_HOC_CACHE_TTL = 30
+# `(stamp, by_ip, built_at)` published as ONE value: connections are served by
+# concurrent threads without a lock, so a new stamp must never be visible next to
+# the previous map.
+_ad_hoc_cache: Optional[tuple] = None
+
+
+def _file_stamp(path: Path) -> Optional[tuple]:
+    """`(mtime_ns, size)` of `path` (file or directory), or None if it is absent."""
+    try:
+        path_stat = path.stat()
+    except OSError:
+        return None
+    return (path_stat.st_mtime_ns, path_stat.st_size)
+
+
+def _registry_path() -> Path:
+    """Path of the tartarus instance registry (`instances.toml`)."""
+    state_home = environ.get("XDG_STATE_HOME") or str(
+        Path.home() / ".local" / "state"
+    )
+    return Path(state_home) / "tartarus" / "instances.toml"
+
+
+def _container_conf_address(conf_path: Path) -> Optional[str]:
+    """`LOCAL_ADDRESS=` value from one `/etc/nixos-containers/<name>.conf` file."""
+    try:
+        text = conf_path.read_text(errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == "LOCAL_ADDRESS":
+            address = value.strip().strip("'\"")
+            if address:
+                return address
+    return None
+
+
+def _instance_templates() -> dict[str, Optional[str]]:
+    """Registry `name` -> `template` (None when the entry declares no template)."""
+    try:
+        with _registry_path().open("rb") as registry_file:
+            document = load(registry_file)
+    except (OSError, ValueError):
+        return {}
+    entries = document.get("instance")
+    if not isinstance(entries, list):
+        return {}
+    templates: dict[str, Optional[str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        instance_name = entry.get("name")
+        if not isinstance(instance_name, str) or not instance_name:
+            continue
+        template = entry.get("template")
+        templates[instance_name] = (
+            template if isinstance(template, str) and template else None
+        )
+    return templates
+
+
+def _ad_hoc_stamp(conf_dir: Path) -> tuple:
+    """Cache key: every `.conf`'s `(name, stamp)` plus the registry's own stamp.
+
+    Per-file entries are required: rewriting an existing `<name>.conf` in place
+    (a restarted instance picking up a new ephemeral id) leaves the directory's
+    own mtime and size untouched, and the two addresses usually have the same
+    length, so a directory-level stamp would keep serving the old address.
+    """
+    conf_stamps = tuple(
+        (conf_path.name, _file_stamp(conf_path))
+        for conf_path in sorted(conf_dir.glob("*.conf"))
+    )
+    return (conf_stamps, _file_stamp(_registry_path()))
+
+
+def _ad_hoc_peer_map() -> dict[str, tuple[str, str]]:
+    """Container peer IP -> `(instance name, template)` (cached, fail-closed).
+
+    Every failure (absent directory, unreadable or malformed registry, bad conf
+    file, unresolvable home directory) degrades to an empty map, which leaves the
+    caller with no identity and therefore the wildcard-only behaviour it had
+    before. An instance whose registry entry declares no template is dropped
+    entirely: the instance name is user-chosen, so it must never be an identity.
+    """
+    global _ad_hoc_cache
+    try:
+        conf_dir = Path(CONTAINERS_CONF_DIR)
+        stamp = _ad_hoc_stamp(conf_dir)
+        cached = _ad_hoc_cache
+        if (
+            cached is not None
+            and cached[0] == stamp
+            and monotonic() - cached[2] < AD_HOC_CACHE_TTL
+        ):
+            return cached[1]
+        templates = _instance_templates()
+        by_ip: dict[str, tuple[str, str]] = {}
+        for conf_path in sorted(conf_dir.glob("*.conf")):
+            template = templates.get(conf_path.stem) or ""
+            if not template:
+                continue
+            address = _container_conf_address(conf_path)
+            if address:
+                by_ip[address] = (conf_path.stem, template)
+        _ad_hoc_cache = (stamp, by_ip, monotonic())
+        return by_ip
+    except Exception as error:  # never let identity resolution break a connection
+        log.debug(f"ad-hoc instance scan failed: {error!r}")
+        return {}
+
+
+def _lookup_ad_hoc_template(peer_ip: str) -> Optional[tuple[str, str]]:
+    """Container peer IP -> `(instance name, template)`, or None if unknown.
+
+    Only covers named children of a template that is still in the instance
+    registry, i.e. instances present both in `/etc/nixos-containers/` and in the
+    registry with a `template`; a declared guest is resolved by the
+    Nix-generated `vm_by_ip` map instead.
+    """
+    try:
+        return _ad_hoc_peer_map().get(peer_ip)
+    except Exception as error:
+        log.debug(f"ad-hoc instance lookup failed: {error!r}")
+        return None
+
+
 def resolve_peer(
     resolution: str,
     ssl_ctx: Optional[ssl.SSLContext],
@@ -2092,6 +2231,20 @@ class Handler(AgentIO, BaseRequestHandler):
             # match there.
             peer_ip = self.client_address[0]
             static_name = self.config.vm_by_ip.get(peer_ip)
+            if static_name is None and resolution == "tartarus":
+                # Not a declared guest: it may be an ad-hoc child of a template.
+                # Inherit the template's name so a rule scoped to the template
+                # covers every child of it (falling back to the instance name
+                # when the registry entry declares none).
+                ad_hoc = _lookup_ad_hoc_template(peer_ip)
+                if ad_hoc is not None:
+                    instance_name, template_name = ad_hoc
+                    static_name = template_name
+                    log.info(
+                        f"Ad-hoc instance {instance_name} "
+                        f"(template {template_name}) "
+                        f"resolved for {peer_ip}"
+                    )
             peer = peer_ip
             unknown_label = f"unknown-ip-{peer_ip}"
         # `vm_name` is the human display label (logs/dialogs/notifications);
