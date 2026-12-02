@@ -224,10 +224,10 @@
         then ids.mkVmIP id
         else ids.mkCtnIP id;
 
-      # Containers get a constant set of their exact addresses; VMs use the
-      # whole subnet (matching the old ruleset). The set is only emitted for
-      # containers, below.
-      useSet = kind == "container";
+      # Both kinds match the whole bridge subnet. Ad-hoc container instances
+      # receive ephemeral ids (101+) and addresses from the same /24, so their
+      # addresses cannot be enumerated in a static set of declared guests.
+      useSet = false;
       srcSetName = "tartarus_${kind}_hosts";
       src =
         if useSet
