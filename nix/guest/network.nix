@@ -68,23 +68,6 @@ in {
     interface = "eth0";
   };
 
-  # The resolver must be reached *through* the bridge gateway, never on-link.
-  # A container often shares its bridge (`trs1`) with the resolver guest, and a
-  # frame switched directly between the two veths is not delivered, so the
-  # reply never comes back. A `/32 via <gateway>` route wins over the connected
-  # /24 (longest prefix match) and makes the query traverse the host, which
-  # forwards it to the resolver and source-NATs it (`dns-resolver-snat` in
-  # nix/host/firewall.nix), so the reply also returns through the host.
-  # VM guests use the systemd-networkd unit above and Darwin guests have no trs
-  # bridge, so both are left untouched; a missing resolver is a no-op.
-  networking.interfaces.eth0.ipv4.routes = mkIf (!g.isVm && p.isLinux && p.dnsResolver != null) [
-    {
-      address = p.dnsResolver;
-      prefixLength = 32;
-      via = p.gateway;
-    }
-  ];
-
   # VSOCK is Linux-VM-only. The guest sshd additionally listens on it so the
   # host can reach it without TCP when VSOCK is available.
   systemd.sockets.sshd-vsock = mkIf p.vsockAvailable {

@@ -410,12 +410,6 @@
         ${optionalString proxyIsGuest "ip daddr ${targetIp} counter return comment \"proxy-no-masq\""}
         ${optionalString hasVm "ip saddr ${ids.vmSubnet} oifname != \"${ids.vmBridge}\" oifname != \"${ids.ctnBridge}\" counter masquerade comment \"vm-masq\""}
         ${optionalString hasCtn "ip saddr ${ids.ctnSubnet} oifname != \"${ids.vmBridge}\" oifname != \"${ids.ctnBridge}\" counter masquerade comment \"ctn-masq\""}
-        ${optionalString (dnsResolverIp != null) (
-          concatMapStringsSep "\n" (
-            net: "ip saddr ${net} ip daddr ${dnsResolverIp} udp dport 53 counter masquerade comment \"dns-resolver-snat\"\nip saddr ${net} ip daddr ${dnsResolverIp} tcp dport 53 counter masquerade comment \"dns-resolver-snat\""
-          )
-          dnsSourceSubnets
-        )}
         ${relayHairpin}
       }
     '';
@@ -627,8 +621,6 @@
             udp dport 68 counter accept
             ip daddr ${p.gateway} udp dport 53 counter accept
             ip daddr ${p.gateway} tcp dport 53 counter accept
-            ip daddr 1.1.1.1 udp dport 53 counter accept
-            ip daddr 1.1.1.1 tcp dport 53 counter accept
 
             # Proxy and DNS to the proxy host; the whole vm/ctn subnets are
             # already reachable below, but these are explicit in case that changes.
