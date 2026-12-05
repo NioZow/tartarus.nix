@@ -627,6 +627,8 @@
             udp dport 68 counter accept
             ip daddr ${p.gateway} udp dport 53 counter accept
             ip daddr ${p.gateway} tcp dport 53 counter accept
+            ip daddr 1.1.1.1 udp dport 53 counter accept
+            ip daddr 1.1.1.1 tcp dport 53 counter accept
 
             # Proxy and DNS to the proxy host; the whole vm/ctn subnets are
             # already reachable below, but these are explicit in case that changes.
