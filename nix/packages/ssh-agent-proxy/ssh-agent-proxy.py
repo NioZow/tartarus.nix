@@ -1868,7 +1868,12 @@ def _registry_path() -> Path:
 
 
 def _container_conf_address(conf_path: Path) -> Optional[str]:
-    """`LOCAL_ADDRESS=` value from one `/etc/nixos-containers/<name>.conf` file."""
+    """`LOCAL_ADDRESS=` value from one `/etc/nixos-containers/<name>.conf` file.
+
+    The recorded value carries the container subnet's prefix (the CLI writes
+    `10.201.0.150/24` so `ip addr add` does not default to a `/32`), while the
+    peer addresses matched against it are bare, so the prefix is dropped.
+    """
     try:
         text = conf_path.read_text(errors="replace")
     except OSError:
@@ -1878,7 +1883,7 @@ def _container_conf_address(conf_path: Path) -> Optional[str]:
         if separator and key.strip() == "LOCAL_ADDRESS":
             address = value.strip().strip("'\"")
             if address:
-                return address
+                return address.split("/", 1)[0]
     return None
 
 

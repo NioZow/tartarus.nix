@@ -1079,10 +1079,30 @@ def test_the_derived_conf_keeps_the_template_network_and_adds_its_own_address(
     # The binds name the instance, never the template.
     assert "machines/containers/box-2:/etc/tartarus/ssh:idmap" in registration
     assert "/home/user/shared/box-2:/home/user/shared:idmap" in registration
-    # The address is the instance's own, not the template's and not the host's.
-    assert "LOCAL_ADDRESS=10.201.0.150" in registration
+    # The address is the instance's own, not the template's and not the host's,
+    # and it carries the container subnet's prefix so `container-init`'s
+    # `ip addr add` does not add a second `/32` next to the guest's `/24`.
+    assert "LOCAL_ADDRESS=10.201.0.150/24" in registration
     # `SYSTEM_PATH` would boot the template's closure; it is never carried.
     assert "SYSTEM_PATH" not in registration
+
+
+def test_the_recorded_address_is_read_back_without_its_prefix(monkeypatch, tmp_path):
+    """`container-init` needs `address/24`; every reader wants the bare address.
+
+    The CLI writes the container subnet's prefix into `LOCAL_ADDRESS` so
+    `ip addr add` does not default to a `/32` and duplicate the guest's own
+    `/24`. The value is a connection target everywhere it is read, and
+    :func:`~tartarus.ctn.used_ids` parses its last octet, so the prefix must
+    never leak out of the registration file.
+    """
+    conf_dir = _stub_ctn_conf_dir(monkeypatch, tmp_path)
+    (conf_dir / "box-2.conf").write_text(
+        "PRIVATE_NETWORK=1\nLOCAL_ADDRESS=10.201.0.150/24\n", encoding="utf-8"
+    )
+
+    assert ctn.read_local_address("box-2") == "10.201.0.150"
+    assert 150 in ctn.used_ids()
 
 
 def test_logs_execs_the_journal_at_its_absolute_path(monkeypatch):

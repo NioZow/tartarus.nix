@@ -445,12 +445,21 @@ def read_local_address(name: str) -> str | None:
     container is declared with a ``hostBridge`` and no address
     (``nix/host/containers.nix``), so the bridge assigns it at start time and
     the file has nothing to report. :func:`container_address` covers that case.
+
+    The recorded value carries the container subnet's prefix (``/24``) so that
+    ``container-init``'s ``ip addr add`` does not fall back to a ``/32``; the
+    bare address is returned here because that is what a caller connects to.
     """
     conf = CTN_CONF_DIR / f"{name}.conf"
     if not conf.exists():
         return None
     match = re.search(r"^LOCAL_ADDRESS=(.+)$", conf.read_text(), re.MULTILINE)
-    return match.group(1) if match else None
+    if not match:
+        return None
+    # The value may carry the container subnet's prefix (`10.201.0.150/24`),
+    # which `ip addr add` needs and :func:`_instance_conf_overrides` writes.
+    # Every caller of this function wants the bare address, so drop it.
+    return match.group(1).split("/", 1)[0].strip()
 
 
 # The interface name the host bridge gives the guest. `nspawn` brings the
@@ -1514,7 +1523,12 @@ def _instance_conf_overrides(base: str, address: str) -> dict[str, str]:
     overrides = {
         key: value for key, value in _INSTANCE_NETWORK_DEFAULTS if key not in declared
     }
-    overrides["LOCAL_ADDRESS"] = address
+    # `container-init` runs `ip addr add $LOCAL_ADDRESS dev eth0`, so a bare
+    # address becomes a `/32` and lands next to the `/24` the guest's own Nix
+    # config assigns (nix/guest/network.nix). Carrying the container subnet's
+    # prefix makes both assignments the same one.
+    subnet_prefix = system.CTN_SUBNET.rsplit("/", 1)[-1]
+    overrides["LOCAL_ADDRESS"] = f"{address}/{subnet_prefix}"
     return overrides
 
 
