@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tartarus import cli, listing  # noqa: E402
+from tartarus import cli, ctn, listing, registry, vm  # noqa: E402
 from tartarus.config import Config, Guest  # noqa: E402
 
 
@@ -176,3 +176,106 @@ def test_list_cli_passes_kind(monkeypatch, capsys, argv, expected_kind):
 
     assert seen == [expected_kind]
     assert json.loads(capsys.readouterr().out) == []
+
+
+# --- the spawned-guest registry -------------------------------------------
+
+
+def _registry_config(tmp_path: Path, *guests: Guest) -> Config:
+    """A config whose state root (and hence registry) is ``tmp_path``."""
+    config = make_config(*guests)
+    config.state_root = tmp_path / "state"
+    config.state_root.mkdir(parents=True)
+    return config
+
+
+def _stub_live_state(monkeypatch, tmp_path) -> None:
+    """Keep the collectors off systemctl/ssh: nothing here is really running.
+
+    The staleness probes are pinned too: they read the host's state tree and
+    unit tree, so without this a container that happens to exist on the test
+    host would change the status a listing reports.
+    """
+    monkeypatch.setattr(ctn, "is_running", lambda _name: False)
+    monkeypatch.setattr(ctn, "read_local_address", lambda _name: "10.201.0.150")
+    monkeypatch.setattr(vm.ssh, "is_running", lambda *_a, **_k: False)
+    monkeypatch.setattr(registry, "SYSTEM_UNIT_DIRS", (tmp_path / "units",))
+    monkeypatch.setattr(ctn, "CTN_STATE_ROOT", tmp_path / "nixos-containers")
+    monkeypatch.setattr(ctn, "CTN_CONF_DIR", tmp_path / "nixos-containers-conf")
+
+
+def test_a_spawned_guest_recorded_in_the_registry_appears_in_list(
+    monkeypatch, tmp_path, capsys
+):
+    """Its registration may be gone; the registry alone must still list it."""
+    config = _registry_config(tmp_path, BOX)
+    _stub_live_state(monkeypatch, tmp_path)
+    # No `nixos-container` registration at all: the registry is the only source.
+    monkeypatch.setattr(ctn, "list_conf_names", lambda: set())
+    registry.save(
+        config,
+        registry.RegistryEntry(name="box-2", template="box", kind="container", autostart=True),
+    )
+
+    listing.action_list(config, json_output=True)
+
+    data = {entry["name"]: entry for entry in json.loads(capsys.readouterr().out)}
+    assert data["box-2"]["kind"] == "container"
+    assert data["box-2"]["type"] == "instance"
+    # No state directory and no unit: the entry is recorded but nothing exists,
+    # which is exactly what `stale` reports (instead of hiding the leftover).
+    assert data["box-2"]["status"] == "stale"
+
+
+def test_a_spawned_guest_is_listed_once_when_its_registration_exists(
+    monkeypatch, tmp_path, capsys
+):
+    """The registry merge must not duplicate the guest the scan already found."""
+    config = _registry_config(tmp_path, BOX)
+    _stub_live_state(monkeypatch, tmp_path)
+    monkeypatch.setattr(ctn, "list_conf_names", lambda: {"box-2"})
+    registry.save(
+        config,
+        registry.RegistryEntry(name="box-2", template="box", kind="container", autostart=True),
+    )
+
+    listing.action_list(config, json_output=True)
+
+    names = [entry["name"] for entry in json.loads(capsys.readouterr().out)]
+    assert names.count("box-2") == 1
+    entry = next(e for e in listing.collect(config) if e["name"] == "box-2")
+    assert entry["type"] == "instance"
+    assert entry["address"] == "10.201.0.150"
+
+
+def test_an_orphaned_container_appears_and_is_marked(monkeypatch, tmp_path, capsys):
+    """Its template is no longer enabled: keep it, marked, rather than drop it."""
+    config = _registry_config(tmp_path)  # no guest enabled any more
+    _stub_live_state(monkeypatch, tmp_path)
+    monkeypatch.setattr(ctn, "list_conf_names", lambda: set())
+    registry.save(
+        config,
+        registry.RegistryEntry(name="box-2", template="box", kind="container", autostart=True),
+    )
+
+    listing.action_list(config, json_output=True)
+
+    data = {entry["name"]: entry for entry in json.loads(capsys.readouterr().out)}
+    assert data["box-2"]["type"] == "orphan"
+    assert data["box-2"]["kind"] == "container"
+
+
+def test_an_orphaned_microvm_appears_and_is_marked(monkeypatch, tmp_path, capsys):
+    """Same for a VM whose template was removed from the flake."""
+    config = _registry_config(tmp_path)  # no guest enabled any more
+    _stub_live_state(monkeypatch, tmp_path)
+    registry.save(
+        config,
+        registry.RegistryEntry(name="plain-2", template="plain", kind="vm", autostart=True),
+    )
+
+    listing.action_list(config, json_output=True)
+
+    data = {entry["name"]: entry for entry in json.loads(capsys.readouterr().out)}
+    assert data["plain-2"]["type"] == "orphan"
+    assert data["plain-2"]["kind"] == "vm"

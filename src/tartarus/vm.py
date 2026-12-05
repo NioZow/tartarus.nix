@@ -1,4 +1,4 @@
-"""MicroVM actions: list/status/start/spawn/stop/restart/logs/ssh/cid/ip/proxy/build.
+"""MicroVM actions: list/status/start/spawn/stop/destroy/restart/logs/ssh/cid/ip/proxy/build.
 
 Ported from the original single-file script. The flake being built is always
 the **user's** flake (``flake_ref``), never tartarus's own repo, and guest
@@ -17,8 +17,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import ca, mounts, ssh, system
+from . import ca, mounts, registry, ssh, system
 from .config import Config
+from .errors import TartarusError
 from .fs import safe_rmtree
 from .hooks import run_hooks
 from .nix import eval as nix_eval
@@ -263,6 +264,25 @@ def collect_instances(config: Config) -> list[dict]:
                     )
                 )
 
+    # Spawned guests recorded in the registry. The state-directory scan above
+    # only recognises a name whose template is still enabled, so a MicroVM whose
+    # template was disabled after the spawn would vanish from `list` while its
+    # state and data stay on disk. It is kept and marked "orphan" instead, so it
+    # stays visible and keeps its recorded template.
+    listed = {entry["name"] for entry in entries}
+    for name, record in sorted(registry.load(config).items()):
+        if record.kind != "vm" or name in listed:
+            continue
+        orphan = record.template not in templates
+        entries.append(
+            instance_info(
+                config,
+                name,
+                "orphan" if orphan else "instance",
+                container_host=record.template in container_hosts,
+            )
+        )
+
     return entries
 
 
@@ -505,6 +525,16 @@ def action_start(config: Config, name: str, mounts: list[str], upgrade: bool = F
 
     runtime_mounts.cleanup_vm_mounts(config, name)
 
+    # The per-guest persistent data directory is the VM's first mount: it
+    # survives stop/start and is wiped only by `destroy`, and being first lets
+    # it flow through `build_mounts_json` exactly like a `--mount` (a later user
+    # mount on the same guest path still wins, since later shares override).
+    # Imported here because `ctn` imports `vm` lazily (circular otherwise).
+    from .ctn import PERSIST_MOUNT, ensure_data_dir
+
+    persist = ensure_data_dir(config, name)
+    mounts = [f"{persist}:{PERSIST_MOUNT}", *mounts]
+
     # Only a build needs the key material baked in -- skip the (for a
     # container-host VM, per-inner) cert work entirely when already running.
     _ensure_build_certs(config, base)
@@ -583,11 +613,78 @@ def action_spawn(
     run_hooks(config, "create", "before", name, template=template, kind="vm")
     action_start(config, name, mounts, upgrade=upgrade)
     run_hooks(config, "create", "after", name, template=template, kind="vm")
+    # Only the registry remembers that this MicroVM was spawned: its state
+    # directory alone cannot say which template it came from. Recorded after the
+    # start succeeded, with the mounts it was launched with and `autostart` set
+    # so a reboot (and `list`) can find it again.
+    registry.save(
+        config,
+        registry.RegistryEntry(
+            name=name,
+            template=template,
+            kind="vm",
+            autostart=True,
+            mounts=list(mounts),
+        ),
+    )
 
 
-def action_stop(config: Config, name: str, purge: bool, debug: bool = False) -> None:
-    base = flake.base_name(config, "vm", name)
-    flake.require_template(config, "vm", base)
+def state_dir_for_destroy(config: Config, name: str) -> Path:
+    """The VM state directory to delete, or a refusal.
+
+    ``destroy`` recursively deletes this path as the invoking user, so it is
+    validated and resolved first: the name must be a safe guest identifier (no
+    ``/``, no ``..``, so no absolute or parent-relative alias ever reaches the
+    deletion path), and the result must be a plain directory directly under
+    ``state_root`` and must not be a symlink a tampered state tree could have
+    planted.
+
+    Raises:
+        TartarusError: if the name is not a safe guest name, if the path is a
+            symlink, or if it resolves outside ``state_root``.
+    """
+    # Imported lazily: ctn imports this module's actions lazily in turn, and the
+    # name validator is the single one every entry point uses.
+    from .ctn import validate_guest_name
+
+    validate_guest_name(name)
+    root = config.state_root
+    target = config.state_dir(name)
+    if target.is_symlink() or target.resolve().parent != root.resolve():
+        raise TartarusError(
+            f"refusing to delete {target}: it is not a plain directory under {root}"
+        )
+    return target
+
+
+def action_stop(
+    config: Config,
+    name: str,
+    destroy: bool = False,
+    debug: bool = False,
+    *,
+    base: str | None = None,
+) -> int:
+    """Stop ``name`` and release its runtime mounts.
+
+    Returns the number of runtime-mount stages that could not be released (still
+    mounted), which :func:`action_destroy` uses to refuse a deletion that would
+    walk through a live bind.
+
+    ``destroy=True`` is the ``stop --destroy`` spelling of
+    :func:`action_destroy`; the CLI routes both to that handler, so this
+    parameter only serves direct callers (``action_restart`` passes ``False``).
+
+    ``base`` is the already-resolved template, passed by :func:`action_destroy`
+    for a spawned instance whose template is no longer enabled: such a guest is
+    not a flake template any more, so re-deriving it here would refuse it.
+    """
+    if destroy:
+        action_destroy(config, name, force=False, debug=debug)
+        return 0
+    if base is None:
+        base = flake.base_name(config, "vm", name)
+        flake.require_template(config, "vm", base)
     state = config.state_dir(name)
 
     _reap_stale_vfkits(config, name)
@@ -654,34 +751,111 @@ def action_stop(config: Config, name: str, purge: bool, debug: bool = False) -> 
     # and drop the state file whether or not the guest was running.
     unreleased = mounts.cleanup_vm_mounts(config, name)
 
-    if purge:
-        # Lifecycle hooks: `remove` is the destruction of the instance's state,
-        # ordered after a real stop and independent of it, so an already-stopped
-        # purge still fires the remove pair and nothing else.
-        run_hooks(config, "remove", "before", name, template=base, kind="vm")
-        if unreleased:
-            # Recursively deleting the state dir would walk through a live bind
-            # and empty the host source directory.
-            warn(
-                f"not purging '{name}': {unreleased} runtime-mount stage(s) are "
-                "still mounted; unmount them and retry"
-            )
-        elif safe_rmtree(state, warn=warn):
-            ok(f"Purged state for '{name}'.")
-        else:
-            warn(
-                f"purged '{name}' only partially: live mounts were left in place"
-            )
-        run_hooks(config, "remove", "after", name, template=base, kind="vm")
+    # The guest process is gone, so its bookkeeping is stale. A `destroy`
+    # removes the whole directory afterwards; for a plain stop this keeps the
+    # built result and only drops the run-time files.
+    (state / "microvm.pid").unlink(missing_ok=True)
+    for sock in state.glob("*.sock"):
+        sock.unlink(missing_ok=True)
+
+    return unreleased
+
+
+def action_destroy(config: Config, name: str, force: bool = False, debug: bool = False) -> None:
+    """Stop a MicroVM and delete its state and disk directory.
+
+    The stop body is reused unchanged, then the state directory (the writable
+    nix-store overlay, the console log, the built result) and the guest's
+    persistent data directory are deleted. The declaration in ``config.toml``
+    is untouched: the guest stays listed and a later ``start`` rebuilds it.
+
+    Root is not required (the state is the invoking user's), but a guest still
+    running after the stop attempt, and a state directory still holding live
+    mount stages, are both refused unless ``--force`` is given: recursively
+    deleting either would leave a hypervisor writing into a deleted tree or
+    empty a host source directory through a live bind.
+
+    Args:
+        config: The resolved runtime configuration.
+        name: The guest or instance name.
+        force: Delete even when the guest is still running or a stage is mounted.
+        debug: Inherit the shutdown command's stdio instead of capturing it.
+
+    Raises:
+        TartarusError: if the name is not a safe guest name, if the guest
+            survives the stop, a mount stage is still mounted, the state
+            directory resolves outside ``state_root``, or the data directory
+            could not be fully wiped without ``--force``.
+    """
+    # The name reaches a state path that is recursively deleted, so it is
+    # validated before anything else (the same validator every entry point uses).
+    from .ctn import validate_guest_name
+
+    validate_guest_name(name)
+    # A spawned instance keeps the template it was spawned from in the registry,
+    # even after that template stops being enabled. Using the record makes such
+    # an orphan (which `list` shows) destroyable, while an unknown name keeps the
+    # flake's own "no such MicroVM" refusal.
+    record = registry.load(config).get(name)
+    if record is not None:
+        base = record.template
     else:
-        (state / "microvm.pid").unlink(missing_ok=True)
-        for sock in state.glob("*.sock"):
-            sock.unlink(missing_ok=True)
+        base = flake.base_name(config, "vm", name)
+        flake.require_template(config, "vm", base)
+
+    unreleased = action_stop(config, name, destroy=False, debug=debug, base=base) or 0
+
+    if ssh.is_running(config, name):
+        if not force:
+            raise TartarusError(
+                f"refusing to delete the state of '{name}': it is still running; "
+                "re-run with --force to delete it anyway"
+            )
+        warn(f"'{name}' is still running; deleting its state anyway (--force)")
+
+    if unreleased:
+        if not force:
+            raise TartarusError(
+                f"refusing to delete the state of '{name}': {unreleased} runtime-mount "
+                "stage(s) are still mounted; unmount them first, or re-run with --force"
+            )
+        warn(
+            f"{unreleased} runtime-mount stage(s) are still mounted; deleting the "
+            f"state of '{name}' anyway (--force)"
+        )
+
+    state = state_dir_for_destroy(config, name)
+
+    # Lifecycle hooks: `remove` is the destruction of the instance's state,
+    # ordered after the stop and fired for a destroy only.
+    run_hooks(config, "remove", "before", name, template=base, kind="vm")
+    if not safe_rmtree(state, warn=warn):
+        raise TartarusError(f"could not delete all of {state}")
+    # A spawned instance leaves its registry entry behind otherwise, and a
+    # destroyed guest would keep appearing in `list`. A no-op for a declarative
+    # guest, which was never registered.
+    registry.remove(config, name)
+    # Imported lazily: ctn imports this module's actions lazily in turn, and
+    # the data-dir layout is shared by both guest kinds.
+    from .ctn import wipe_data_or_refuse
+
+    # A wipe that could not finish must not be reported as a clean destroy: it
+    # fails the command, or warns that data may remain under `--force`.
+    wipe_data_or_refuse(config, name, force)
+    run_hooks(config, "remove", "after", name, template=base, kind="vm")
+    if record is not None:
+        # A spawned instance was never declared, so nothing of it remains.
+        ok(f"Destroyed '{name}'.")
+        return
+    ok(
+        f"Deleted the state of '{name}'. It remains declared in the NixOS "
+        "configuration and will be recreated on the next start."
+    )
 
 
 def action_restart(config: Config, name: str, debug: bool = False, upgrade: bool = False) -> None:
     # No `restart` event: it is exactly stop+start, so both hook sets fire.
-    action_stop(config, name, purge=False, debug=debug)
+    action_stop(config, name, destroy=False, debug=debug)
     action_start(config, name, mounts=[], upgrade=upgrade)
 
 
@@ -716,8 +890,17 @@ def dispatch(config: Config, args) -> None:
         action_build(config, args.name, args.mounts, upgrade=args.upgrade)
     elif args.command == "spawn":
         action_spawn(config, args.template, args.name, args.mounts, upgrade=args.upgrade)
+    elif args.command == "destroy" or getattr(args, "destroy", False):
+        # `tartarus destroy <guest>` and the `stop --destroy` alias share one
+        # handler, so the two spellings cannot drift apart.
+        action_destroy(
+            config,
+            args.name,
+            getattr(args, "force", False),
+            getattr(args, "debug", False),
+        )
     elif args.command == "stop":
-        action_stop(config, args.name, args.purge, args.debug)
+        action_stop(config, args.name, destroy=False, debug=args.debug)
     elif args.command == "restart":
         action_restart(config, args.name, args.debug, upgrade=args.upgrade)
     elif args.command == "logs":
