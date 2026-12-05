@@ -85,8 +85,10 @@
   # host sources, exactly as the old hand-written container module did.
   #
   # `/var/lib/tartarus/persist` is the guest's persistent data directory:
-  # writable, created by the CLI on the first start (`ctn.ensure_data_dir`) at
-  # `<dataRoot>/<name>`, and wiped only by `tartarus destroy`.
+  # writable, normally created by the CLI on the first start
+  # (`ctn.ensure_data_dir`) at `<dataRoot>/<name>`, and wiped only by
+  # `tartarus destroy`. The unit below cannot rely on that: see the `preStart`
+  # note in `config`.
   mkBindMounts = name: g:
     {
       "/etc/tartarus/ssh" = {
@@ -182,5 +184,23 @@ in {
         inherit (attrs) specialArgs;
       })
     names);
+
+    # `container@<name>.service` (nixos-containers.nix) runs `systemd-nspawn`
+    # directly, so it never calls the CLI's `ensure_data_dir`. On boot or a bare
+    # `systemctl start` the persist bind source `<dataRoot>/<name>` is then
+    # missing and nspawn aborts with `Failed to clone ...: No such file or
+    # directory`, after which the unit reaches its start limit. Create it here:
+    # this runs before nspawn because systemd-lib merges `preStart` into the
+    # ExecStartPre nixos-containers.nix already generates (`types.lines`).
+    # `install` runs *as the tartarus user*, so both directories get that
+    # account's real uid/gid, exactly as `ensure_data_dir` chowns them to the
+    # invoking user; nothing has to resolve a uid or group here, and `install`
+    # also fixes an existing directory that root or another user owns.
+    systemd.services = listToAttrs (map (name: nameValuePair "container@${name}" {
+      preStart = ''
+        set -e
+        ${pkgs.util-linux}/bin/runuser -u ${username} -- ${pkgs.coreutils}/bin/install -d -m 0755 '${config.tartarus.dataRoot}' '${config.tartarus.dataRoot}/${name}'
+      '';
+    }) names);
   };
 }
