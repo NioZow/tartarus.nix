@@ -2469,12 +2469,34 @@ class Handler(AgentIO, BaseRequestHandler):
             client.close()
             log.debug(f"Connection with {self.vm_name} closed")
 
-    def _handle_identities(
-        self, client: socket, raw_msg: bytes, real_agents: dict[str, "AgentLink"]
-    ) -> None:
-        aggregated_identities = []
+    def _collect_identities(
+        self, real_agents: dict[str, "AgentLink"], request_msg: bytes
+    ) -> list[tuple[bytes, bytes]]:
+        """Ask every connected upstream for its identities and admit what this
+        client may see.
+
+        This is the single discovery path. `_handle_identities` uses it to
+        answer the client, and `_handle_sign_request` uses it to learn a key on
+        a connection that never sent `REQUEST_IDENTITIES` (a sign-only client),
+        so admission never depends on connection-local history.
+
+        Records the advertising upstream in `key_upstream` so a later sign goes
+        to the agent that really holds the key, and admits each eligible blob
+        through `_maybe_autoregister` (which applies the matching rule or
+        `DEFAULT_RULE`; it never admits a blob the rules reject).
+
+        Args:
+            real_agents: Connected upstream links, keyed by upstream id.
+            request_msg: The raw `SSH_AGENTC_REQUEST_IDENTITIES` message to
+                forward unchanged.
+
+        Returns:
+            The allowed `(key_blob, comment)` pairs, in upstream order and
+            de-duplicated by pair.
+        """
+        aggregated_identities: list[tuple[bytes, bytes]] = []
         for path, link in real_agents.items():
-            resp = link.request(raw_msg)
+            resp = link.request(request_msg)
             if not resp or resp[0] != AgentMsg.IDENTITIES_ANSWER:
                 continue
 
@@ -2503,6 +2525,14 @@ class Handler(AgentIO, BaseRequestHandler):
                         f"Filtered out unauthorized identity from upstream: {comment.decode(errors='replace')}"
                     )
 
+        return aggregated_identities
+
+    def _handle_identities(
+        self, client: socket, raw_msg: bytes, real_agents: dict[str, "AgentLink"]
+    ) -> None:
+        """Answer `SSH_AGENTC_REQUEST_IDENTITIES` with the admitted keys."""
+        aggregated_identities = self._collect_identities(real_agents, raw_msg)
+
         payload = pack(">BI", AgentMsg.IDENTITIES_ANSWER, len(aggregated_identities))
         for blob, comment in aggregated_identities:
             payload += pack(">I", len(blob)) + blob
@@ -2519,7 +2549,27 @@ class Handler(AgentIO, BaseRequestHandler):
         key_blob = buf.read_string()
         data_to_sign = buf.read_string()
         purpose = self._determine_purpose(data_to_sign)
+        is_auth = purpose == "SSH Server Authentication"
         title = f"SSH Agent proxy: {self.vm_name}"
+
+        if key_blob not in self.allowed_keys_for_client:
+            # Admission must not depend on what this connection happened to ask
+            # first. A sign-only caller (`ssh-keygen -Y sign`, `ssh-add -T`, a
+            # library) never sends REQUEST_IDENTITIES, so wildcard/auto keys
+            # were never discovered for it. Learn them now through the same
+            # upstream fan-out the identities path uses, then re-evaluate
+            # admission below. Exactly one refresh per sign request: a key that
+            # stays unknown is refused without retrying. A key the config
+            # pre-admits never reaches this branch, and every policy check
+            # (deny, ask, data-signing default, session-bind) below runs
+            # unchanged on whatever the refresh admits.
+            log.debug(
+                f"Unknown key for {self.vm_name}; refreshing identities before "
+                "deciding the sign request"
+            )
+            self._collect_identities(
+                real_agents, bytes([AgentMsg.REQUEST_IDENTITIES])
+            )
 
         if key_blob not in self.allowed_keys_for_client:
             log_msg = f"Forbidden key request: VM={self.vm_name}, Purpose={purpose}"
@@ -2530,7 +2580,6 @@ class Handler(AgentIO, BaseRequestHandler):
 
         k_cfg = self.allowed_keys_for_client[key_blob]
         rule = self.key_rule[key_blob]
-        is_auth = purpose == "SSH Server Authentication"
         # Per-usage policy ("deny" | "ask" | "allow") from the matched rule.
         # data_signing defaults to "deny" so a guest cannot get arbitrary data
         # signed unless a rule enables it.
@@ -2567,12 +2616,14 @@ class Handler(AgentIO, BaseRequestHandler):
         )
 
         if is_authorized:
-            resp, answered_by = self._sign_via_upstream(
+            resp, answered_by, refusal_reason = self._sign_via_upstream(
                 key_blob, k_cfg, raw_msg, real_agents
             )
             if resp is None:
                 log.warning(
-                    f"Upstream agent closed before responding for key {k_cfg.id}"
+                    f"Upstream agent closed before responding for key {k_cfg.id}: "
+                    f"VM={self.vm_name}, Purpose={purpose}, "
+                    f"Last={answered_by}, Reason={refusal_reason}"
                 )
                 self._send_msg(client, bytes([AgentMsg.FAILURE]))
                 return
@@ -2581,7 +2632,8 @@ class Handler(AgentIO, BaseRequestHandler):
                 # cancelled touch/PIN prompt on the agent that owns the key).
                 log.warning(
                     f"Upstream agent refused signing: VM={self.vm_name}, "
-                    f"Key={k_cfg.id}, Purpose={purpose}, Last={answered_by}"
+                    f"Key={k_cfg.id}, Purpose={purpose}, Last={answered_by}, "
+                    f"Reason={refusal_reason}"
                 )
                 self._send_msg(client, resp)
                 return
@@ -2618,8 +2670,11 @@ class Handler(AgentIO, BaseRequestHandler):
         not `SSH_AGENT_FAILURE` (the documented relay behaviour). An upstream
         that returns nothing (dead connection) is skipped rather than treated as
         a refusal, and the key's owner is retried once when it went silent.
-        Returns `(response, upstream_id)`; the response is None only when no
-        upstream answered and the owner's retry also failed.
+        Returns `(response, upstream_id, reason)`; the response is None only
+        when no upstream answered and the owner's retry also failed. On a
+        FAILURE, `upstream_id` is the agent that actually refused (the key's
+        owner or its pinned socket) and `reason` says why it failed; `reason` is
+        empty on success.
         """
         owner = self.key_upstream.get(key_blob)
         preferred = k_cfg.socket if k_cfg.explicit_socket else (owner or k_cfg.socket)
@@ -2633,6 +2688,10 @@ class Handler(AgentIO, BaseRequestHandler):
 
         last: Optional[bytes] = None
         last_path: Optional[str] = None
+        # First refusal, i.e. the pinned socket or the key's real owner. A later
+        # FAILURE only means "I don't hold this key", so it must never overwrite
+        # the meaningful upstream in the log.
+        first_refusal: Optional[tuple[bytes, str]] = None
         owner_silent = False
         seen: set[str] = set()
         for path in candidates:
@@ -2648,8 +2707,10 @@ class Handler(AgentIO, BaseRequestHandler):
                     owner_silent = True
                 continue
             if resp[0] != AgentMsg.FAILURE:
-                return resp, path
+                return resp, path, ""
             last = resp
+            if first_refusal is None:
+                first_refusal = (resp, path)
         # A FAILURE from an agent that does not own the key says nothing about
         # the key: it is only "I don't have it". When the real owner went silent
         # (a pooled vsock/tcp link torn down by a concurrent request), retry it
@@ -2658,10 +2719,22 @@ class Handler(AgentIO, BaseRequestHandler):
         if owner_silent and owner is not None and owner in real_agents:
             resp = real_agents[owner].request(raw_msg)
             if resp:
-                return resp, owner
+                if resp[0] != AgentMsg.FAILURE:
+                    return resp, owner, ""
+                # The owner answered this time -- that refusal is the cause.
+                first_refusal = (resp, owner)
+        if first_refusal is not None:
+            refused_resp, refused_path = first_refusal
+            if refused_path == owner:
+                reason = "the upstream that owns the key refused"
+            elif refused_path == preferred:
+                reason = "the pinned/first upstream refused"
+            else:
+                reason = f"{refused_path} refused"
+            return refused_resp, refused_path, reason
         if last is not None:
-            return last, last_path
-        return None, last_path
+            return last, last_path, "every upstream refused"
+        return None, last_path, "no upstream answered"
 
     def _dialog_program(self) -> str:
         return self.config.dialog_program or (
