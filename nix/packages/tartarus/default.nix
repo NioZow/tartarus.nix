@@ -11,7 +11,7 @@
     ]
     ++ lib.optionals pkgs.stdenv.isLinux [pkgs.util-linux]; # `sg` for the kvm-group re-exec
 in
-  pkgs.python3Packages.buildPythonApplication {
+  pkgs.python314Packages.buildPythonApplication {
     pname = "tartarus";
     version = "0.1.0";
     pyproject = true;
@@ -26,7 +26,7 @@ in
       ];
     };
 
-    build-system = [pkgs.python3Packages.hatchling];
+    build-system = [pkgs.python314Packages.hatchling];
     dependencies = [];
 
     # Fail the build if a module is missing from the packaged source (e.g. a new
