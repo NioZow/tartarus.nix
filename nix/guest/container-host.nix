@@ -433,7 +433,11 @@ in {
           # so home-manager can activate (see homeTmpfilesModule).
           config = {imports = inner.modules ++ [(homeTmpfilesModule inner)];};
           specialArgs = inner.specialArgs;
-          inherit (bindSpec) bindMounts extraFlags;
+          inherit (bindSpec) bindMounts;
+          # Same per-guest nspawn passthroughs as the native path; `extraFlags`
+          # appends to the bind-mount flags, never replaces them.
+          inherit (inner.cfg.container) allowedDevices additionalCapabilities enableTun;
+          extraFlags = bindSpec.extraFlags ++ inner.cfg.container.extraFlags;
         }
     )
     innerContainers

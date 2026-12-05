@@ -3,6 +3,7 @@
 # transport (wprsd from the `wprs` input) and the login-shell environment
 # bridge. No personal content lives here.
 {
+  config,
   lib,
   inputs,
   system,
@@ -21,6 +22,15 @@
     ;
   g = tartarusGuest;
   user = g.user.name;
+
+  # The prompt configuration is written once, in nix/guest/base.nix: its
+  # `starshipToml` is parsed into `programs.starship.settings` (the store file
+  # STARSHIP_CONFIG falls back to) and published here through
+  # `environment.etc."tartarus/starship.toml"`, which exists only as an
+  # eval-time carrier so both modules share one text. Reading it back gives
+  # every guest -- including those whose userConfig is only rex-base.nix -- a
+  # real `~/.config/starship.toml` instead of depending on that fallback.
+  starshipToml = config.environment.etc."tartarus/starship.toml".text;
 in {
   # The wprs input provides the `services.wprsd` NixOS module; import it always
   # so the option exists, and enable it only for graphical guests.
@@ -71,6 +81,22 @@ in {
         home.file.".bash_profile".text = mkDefault ''
           [ -f ~/.bashrc ] && . ~/.bashrc
         '';
+        # zsh's newuser module checks only $ZDOTDIR/{.zshenv,.zprofile,.zshrc,
+        # .zlogin} and runs `zsh-newuser-install` when none exists -- the
+        # system-wide /etc/zshrc is not consulted. The real interactive
+        # configuration lives there (programs.zsh in base.nix); this file only
+        # has to exist. Managed as a store symlink so it cannot drift, and
+        # mkDefault so a guest's own home content can replace it.
+        home.file.".zshrc".text = mkDefault ''
+          # Managed by tartarus (nix/guest/home.nix). Interactive zsh settings
+          # are system-wide in /etc/zshrc; this file exists so zsh does not
+          # start zsh-newuser-install.
+        '';
+        # A real prompt config for every guest, including those whose userConfig
+        # is only rex-base.nix. Never empty: it is the same value base.nix gives
+        # the system-wide fallback, so a guest without a user config no longer
+        # runs starship's built-in defaults by accident.
+        home.file.".config/starship.toml".text = mkDefault starshipToml;
       }
     ];
   };

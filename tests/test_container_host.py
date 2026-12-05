@@ -268,13 +268,39 @@ def _done(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
+def _no_sudo(cmd: list[str], where: str) -> None:
+    """The CLI never escalates: no privileged argv may contain ``sudo``."""
+    assert "sudo" not in cmd, f"{where}: escalated argv {cmd}"
+
+
+def _forbid_root_runner(monkeypatch, reason: str) -> None:
+    """Make ``ctn.run_root`` fail if reached, after rejecting any ``sudo`` argv."""
+
+    def _run_root(cmd, **_kwargs):
+        _no_sudo(cmd, "ctn root runner")
+        pytest.fail(reason)
+
+    monkeypatch.setattr(ctn, "run_root", _run_root)
+
+
+def _record_root_runner(monkeypatch) -> list[list[str]]:
+    """Record ``ctn.run_root`` argv, asserting none carries a ``sudo`` element."""
+    calls: list[list[str]] = []
+
+    def _run_root(cmd, **_kwargs):
+        _no_sudo(cmd, "ctn root runner")
+        calls.append(list(cmd))
+
+    monkeypatch.setattr(ctn, "run_root", _run_root)
+    return calls
+
+
 def _patch_nested_start(monkeypatch, state: str = "stopped") -> tuple[list[tuple], list[tuple]]:
     """Mock the VM start, the unit-state probe and the SSH systemctl."""
     monkeypatch.setattr(ctn, "base_name", lambda _c, _n: "inner")
     monkeypatch.setattr(ctn, "require_template", lambda *_a, **_k: None)
     monkeypatch.setattr(ctn.ca, "ensure_ctn_certs", lambda *_a, **_k: None)
-    monkeypatch.setattr(ctn, "run_sudo", lambda *_a, **_k: pytest.fail("nixos-container was invoked"))
-    monkeypatch.setattr(ctn, "run_sudo_quiet", lambda *_a, **_k: pytest.fail("nixos-container was invoked"))
+    _forbid_root_runner(monkeypatch, "nixos-container was invoked")
     started: list[tuple] = []
     monkeypatch.setattr(
         vm, "action_start", lambda _c, name, mounts, upgrade=False: started.append((name, mounts, upgrade))
@@ -382,7 +408,7 @@ def test_nested_restart_over_ssh(monkeypatch, tmp_path):
     monkeypatch.setattr(ctn, "base_name", lambda _c, _n: "inner")
     monkeypatch.setattr(ctn, "require_template", lambda *_a, **_k: None)
     monkeypatch.setattr(ctn.ssh, "is_running", lambda _c, _n: True)
-    monkeypatch.setattr(ctn, "run_sudo", lambda *_a, **_k: pytest.fail("host systemctl was invoked"))
+    _forbid_root_runner(monkeypatch, "host systemctl was invoked")
     monkeypatch.setattr(ctn.ca, "ensure_ctn_certs", lambda *_a, **_k: None)
     ctl: list[tuple] = []
     monkeypatch.setattr(
@@ -426,7 +452,8 @@ def test_nested_systemctl_runs_as_root_over_ssh(monkeypatch, tmp_path):
 
     assert len(calls) == 1
     argv = calls[0]
-    assert argv[0] == "ssh"
+    # the local ssh is resolved absolutely, never through the caller PATH
+    assert argv[0].endswith("/ssh")
     assert "root@ch" in argv
     assert "sudo" not in argv
     assert argv[-3:] == [ctn.VM_SYSTEMCTL, "stop", "container@inner"]
@@ -465,7 +492,8 @@ def test_nested_states_batches_in_one_ssh_roundtrip(monkeypatch, tmp_path):
     assert states == {"dotfiles": "running", "inner": "stopped"}
     assert len(calls) == 1
     argv = calls[0]
-    assert argv[0] == "ssh"
+    # the local ssh is resolved absolutely, never through the caller PATH
+    assert argv[0].endswith("/ssh")
     assert "ch" in argv
     # ssh joins the remote-command arguments with spaces, so the whole script
     # must be ONE argv element. Passing ["sh", "-c", script] lets ssh send
@@ -521,7 +549,8 @@ def test_nested_ssh_builds_proxyjump_argv(monkeypatch, tmp_path):
 
     assert len(calls) == 1
     argv = calls[0]
-    assert argv[0] == "ssh"
+    # the local ssh is resolved absolutely, never through the caller PATH
+    assert argv[0].endswith("/ssh")
     assert "ProxyJump=ch.trs" in argv
     assert "HostKeyAlias=inner.trs" in argv
     assert "HostName=inner" in argv
@@ -741,7 +770,7 @@ def test_native_stop_cleans_runtime_mounts(monkeypatch, tmp_path):
     monkeypatch.setattr(ctn, "require_template", lambda *_a, **_k: None)
     monkeypatch.setattr(ctn, "list_conf_names", lambda: {"box"})
     monkeypatch.setattr(ctn, "is_running", lambda _n: True)
-    monkeypatch.setattr(ctn, "run_sudo_quiet", lambda *_a, **_k: None)
+    root_calls = _record_root_runner(monkeypatch)
     cleaned: list[str] = []
     monkeypatch.setattr(
         ctn.mounts,
@@ -752,6 +781,8 @@ def test_native_stop_cleans_runtime_mounts(monkeypatch, tmp_path):
     ctn.action_stop(config, "box", False)
 
     assert cleaned == ["box"]
+    # The stop itself goes through the root-only runner, never through sudo.
+    assert root_calls and root_calls[-1][-1] == "container@box"
 
 
 def test_nested_stop_cleans_runtime_mounts(monkeypatch, tmp_path):

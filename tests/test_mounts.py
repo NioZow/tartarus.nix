@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import stat
 import subprocess
@@ -12,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tartarus import mounts, ssh  # noqa: E402
+from tartarus import mounts, process, ssh  # noqa: E402
 from tartarus.config import Config, Guest  # noqa: E402
 from tartarus.errors import TartarusError  # noqa: E402
 
@@ -307,6 +308,83 @@ def test_action_mount_container_records_record(monkeypatch, tmp_path):
     assert mounts.read_state(config, "box") == [record]
 
 
+# --- root gating ----------------------------------------------------------
+
+
+def test_action_mount_refuses_a_non_root_run(monkeypatch, tmp_path):
+    """A non-root ``mount`` must refuse up front and launch nothing."""
+    config = make_config(tmp_path, VAULT)
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.setattr(mounts.privilege, "is_root", lambda: False)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("a non-root mount launched a host command"),
+    )
+    monkeypatch.setattr(
+        mounts.ssh,
+        "run_remote",
+        lambda *_a, **_k: pytest.fail("a non-root mount reached the guest"),
+    )
+
+    with pytest.raises(TartarusError, match="sudo tartarus") as exc:
+        mounts.action_mount(config, "vault", f"{source}:/home/user/src")
+
+    assert "needs root" in str(exc.value)
+    assert mounts.read_state(config, "vault") == []
+
+
+def test_action_unmount_refuses_a_non_root_run(monkeypatch, tmp_path):
+    """A non-root ``unmount`` must refuse and leave the record untouched."""
+    config = make_config(tmp_path, VAULT)
+    record = {"id": "a1", "kind": "vm", "target": "/mnt", "mode": "rw"}
+    mounts.write_state(config, "vault", [record])
+    monkeypatch.setattr(mounts.privilege, "is_root", lambda: False)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("a non-root unmount launched a host command"),
+    )
+    monkeypatch.setattr(
+        mounts.ssh,
+        "run_remote",
+        lambda *_a, **_k: pytest.fail("a non-root unmount reached the guest"),
+    )
+
+    with pytest.raises(TartarusError, match="sudo tartarus") as exc:
+        mounts.action_unmount(config, "vault", "/mnt")
+
+    assert "needs root" in str(exc.value)
+    assert mounts.find_record(config, "vault", "/mnt") == record
+
+
+def test_action_mounts_lists_records_as_a_plain_user(monkeypatch, tmp_path, capsys):
+    """The read-only listing is deliberately not gated: it must keep working."""
+    config = make_config(tmp_path, VAULT)
+    mounts.write_state(
+        config,
+        "vault",
+        [
+            {
+                "id": "a1",
+                "kind": "vm",
+                "target": "/mnt",
+                "mode": "rw",
+                "source": "/home/user/src",
+            }
+        ],
+    )
+    monkeypatch.setattr(mounts.privilege, "is_root", lambda: False)
+    monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
+
+    mounts.action_mounts(config, "vault")
+
+    out = capsys.readouterr().out
+    assert "/mnt" in out
+    assert "/home/user/src" in out
+
+
 # --- ssh.run_remote -------------------------------------------------------
 
 
@@ -449,21 +527,60 @@ def _install_fake_remote(monkeypatch, *, helper_code: int = 0) -> list[list[str]
     return calls
 
 
-def _install_fake_sudo(monkeypatch) -> list[list[str]]:
+def _assert_no_sudo(cmd: list[str], where: str) -> None:
+    """The CLI never escalates: no privileged argv may contain ``sudo``."""
+    assert "sudo" not in cmd, f"{where}: escalated argv {cmd}"
+
+
+def _install_fake_root(monkeypatch) -> list[list[str]]:
+    """Record the root-only runner's argv, rejecting any ``sudo`` element."""
     calls: list[list[str]] = []
 
     def _run(cmd, **_kwargs):
+        _assert_no_sudo(cmd, "root runner")
         calls.append(list(cmd))
         return _completed(cmd, 0)
 
-    monkeypatch.setattr(mounts.process, "run_sudo_capture", _run)
+    monkeypatch.setattr(mounts.process, "run_root_capture", _run)
     return calls
 
 
-def _install_fake_sudo_mounts(
+def _report_root_owned(monkeypatch, *paths: Path) -> None:
+    """Make ``lstat`` report ``paths`` as root-owned 0755 directories.
+
+    The suite runs unprivileged, so a directory it creates belongs to its own
+    uid. The staging check is about what root created, so the stat is faked for
+    the named paths rather than the check being skipped.
+    """
+    real_lstat = os.lstat
+    watched = {Path(path) for path in paths}
+
+    def _lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if Path(path) not in watched:
+            return info
+        return os.stat_result(
+            (
+                stat.S_IFDIR | 0o755,
+                info.st_ino,
+                info.st_dev,
+                info.st_nlink,
+                0,
+                0,
+                info.st_size,
+                info.st_atime,
+                info.st_mtime,
+                info.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(mounts.os, "lstat", _lstat)
+
+
+def _install_fake_root_mounts(
     monkeypatch, mounted: set[Path]
 ) -> list[list[str]]:
-    """Fake sudo with real mount-point bookkeeping.
+    """Fake root runner with real mount-point bookkeeping.
 
     ``umount`` succeeds and clears the path from ``mounted``; ``os.path.ismount``
     consults that set, mirroring what the kernel reports afterwards.
@@ -471,12 +588,13 @@ def _install_fake_sudo_mounts(
     calls: list[list[str]] = []
 
     def _run(cmd, **_kwargs):
+        _assert_no_sudo(cmd, "root runner")
         calls.append(list(cmd))
-        if cmd and cmd[0] == "umount":
+        if cmd and Path(cmd[0]).name == "umount":
             mounted.discard(Path(cmd[-1]))
         return _completed(cmd, 0)
 
-    monkeypatch.setattr(mounts.process, "run_sudo_capture", _run)
+    monkeypatch.setattr(mounts.process, "run_root_capture", _run)
     monkeypatch.setattr(mounts.os.path, "ismount", lambda path: Path(path) in mounted)
     return calls
 
@@ -500,11 +618,14 @@ def test_action_mount_vm_happy_path(monkeypatch, tmp_path, kwargs, mode):
     monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
     monkeypatch.setattr(mounts.secrets, "token_hex", lambda _n: "deadbeef")
     remote = _install_fake_remote(monkeypatch)
-    sudo = _install_fake_sudo(monkeypatch)
+    root_calls = _install_fake_root(monkeypatch)
+    stage = tmp_path / "vault" / mounts.STAGING_NAME / "deadbeef"
+    _report_root_owned(monkeypatch, stage)
+    chowned: list[Path] = []
+    monkeypatch.setattr(mounts.privilege, "chown_invoking", chowned.append)
 
     mounts.action_mount(config, "vault", f"{source}:/home/user/src", **kwargs)
 
-    stage = tmp_path / "vault" / mounts.STAGING_NAME / "deadbeef"
     record = mounts.read_state(config, "vault")[0]
     assert record == {
         "id": "deadbeef",
@@ -523,11 +644,25 @@ def test_action_mount_vm_happy_path(monkeypatch, tmp_path, kwargs, mode):
         mode,
     ]
 
-    expected_sudo = [["mount", "--bind", str(source.resolve()), str(stage)]]
+    expected_root = [
+        [process.host_bin("mount"), "--bind", str(source.resolve()), str(stage)]
+    ]
     if mode in ("ro", "overlay"):
-        expected_sudo.append(["mount", "-o", "remount,ro,bind", str(stage)])
-    assert sudo == expected_sudo
+        expected_root.append(
+            [
+                process.host_bin("mount"),
+                "-o",
+                "remount,ro,bind",
+                str(stage),
+            ]
+        )
+    assert root_calls == expected_root
     assert stage.is_dir()
+    # The staging tree stays root-owned (0755): an entry the invoking user owned
+    # could be unlinked and replaced with a symlink before the bind.
+    assert stat.S_IMODE(stage.stat().st_mode) == 0o755
+    assert stage not in chowned
+    assert mounts.staging_root(config, "vault") not in chowned
 
 
 def test_action_mount_vm_helper_failure_releases_stage(monkeypatch, tmp_path):
@@ -538,14 +673,218 @@ def test_action_mount_vm_helper_failure_releases_stage(monkeypatch, tmp_path):
     monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
     monkeypatch.setattr(mounts.secrets, "token_hex", lambda _n: "deadbeef")
     _install_fake_remote(monkeypatch, helper_code=1)
-    sudo = _install_fake_sudo_mounts(monkeypatch, {stage})
+    root_calls = _install_fake_root_mounts(monkeypatch, {stage})
+    _report_root_owned(monkeypatch, stage)
 
     with pytest.raises(TartarusError, match="failed to mount"):
         mounts.action_mount(config, "vault", f"{source}:/home/user/src")
 
-    assert ["umount", str(stage)] in sudo
+    assert [process.host_bin("umount"), str(stage)] in root_calls
     assert not stage.exists()
     assert mounts.read_state(config, "vault") == []
+
+
+def _hostile_stage(tmp_path: Path, kind: str) -> Path:
+    """A staging root whose entry is a symlink, a file or a user-owned dir."""
+    root = tmp_path / "vault" / mounts.STAGING_NAME
+    root.mkdir(parents=True)
+    stage = root / "deadbeef"
+    if kind == "symlink":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        stage.symlink_to(elsewhere, target_is_directory=True)
+    elif kind == "file":
+        stage.write_text("not a directory", encoding="utf-8")
+    else:
+        if os.getuid() == 0:  # pragma: no cover - the suite runs unprivileged
+            pytest.skip("cannot create a non-root-owned directory as root")
+        stage.mkdir()
+    return stage
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file", "user-owned"])
+def test_mount_vm_refuses_an_untrusted_stage(monkeypatch, tmp_path, kind):
+    """A stage swapped after allocation must be refused before any bind."""
+    config = make_config(tmp_path, VAULT)
+    source = tmp_path / "src"
+    source.mkdir()
+    stage = _hostile_stage(tmp_path, kind)
+    monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
+    monkeypatch.setattr(mounts.secrets, "token_hex", lambda _n: "deadbeef")
+    monkeypatch.setattr(mounts, "_allocate_stage", lambda _root: ("deadbeef", stage))
+    _install_fake_remote(monkeypatch)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("bound onto an untrusted stage"),
+    )
+
+    with pytest.raises(TartarusError, match="refusing to bind"):
+        mounts._mount_vm(config, "vault", source, "/home/user/src", "rw")
+
+    assert mounts.read_state(config, "vault") == []
+
+
+def _fake_root_stage_tree(
+    monkeypatch, hostile: dict[Path, os.stat_result] | None = None
+) -> list[Path]:
+    """Fake the root-owned ``/run/tartarus-mounts`` tree the suite cannot create.
+
+    Only paths at or under :data:`mounts.ROOT_STAGING_ROOT` are intercepted:
+    ``mkdir``/``chmod`` are recorded instead of touching ``/run``, and
+    ``lstat`` reports a root-owned 0755 directory unless ``hostile`` supplies a
+    different stat result for that exact path. Every other path falls through
+    to the real implementation, so the user state directory is still written
+    for real.
+    """
+    overrides = {Path(path): info for path, info in (hostile or {}).items()}
+    created: list[Path] = []
+    real_mkdir = os.mkdir
+    real_chmod = os.chmod
+    real_lstat = os.lstat
+    root = str(mounts.ROOT_STAGING_ROOT)
+
+    def _is_root_stage(path: object) -> bool:
+        text = os.fspath(path)  # type: ignore[arg-type]
+        return text == root or text.startswith(root + os.sep)
+
+    def _mkdir(path, mode=0o777, *args, **kwargs):
+        if _is_root_stage(path):
+            created.append(Path(path))
+            return None
+        return real_mkdir(path, mode, *args, **kwargs)
+
+    def _chmod(path, mode, *args, **kwargs):
+        if _is_root_stage(path):
+            return None
+        return real_chmod(path, mode, *args, **kwargs)
+
+    def _lstat(path, *args, **kwargs):
+        candidate = Path(path)
+        if candidate in overrides:
+            return overrides[candidate]
+        if _is_root_stage(path):
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(mounts.os, "mkdir", _mkdir)
+    monkeypatch.setattr(mounts.os, "chmod", _chmod)
+    monkeypatch.setattr(mounts.os, "lstat", _lstat)
+    return created
+
+
+def _stat_result(mode: int, uid: int) -> os.stat_result:
+    """A ``lstat`` result with ``mode``/``uid`` and no other meaningful field."""
+    return os.stat_result((mode, 1, 1, 1, uid, 0, 0, 0, 0, 0))
+
+
+def test_staging_root_follows_the_privilege_level(monkeypatch, tmp_path):
+    """Root stages in /run/tartarus-mounts; the state path never moves."""
+    config = make_config(tmp_path, VAULT)
+    monkeypatch.setattr(mounts.privilege, "effective_root", lambda: False)
+    assert (
+        mounts.staging_root(config, "vault")
+        == tmp_path / "vault" / mounts.STAGING_NAME
+    )
+    assert mounts.state_path(config, "vault") == tmp_path / "vault" / mounts.STATE_NAME
+
+    monkeypatch.setattr(mounts.privilege, "effective_root", lambda: True)
+    assert mounts.ROOT_STAGING_ROOT == Path("/run/tartarus-mounts")
+    assert mounts.staging_root(config, "vault") == Path("/run/tartarus-mounts/vault")
+    assert mounts.state_path(config, "vault") == tmp_path / "vault" / mounts.STATE_NAME
+
+
+def test_mount_vm_root_stages_under_run_and_keeps_state_per_user(
+    monkeypatch, tmp_path
+):
+    """A root mount stages in the root-owned tree, not in the user's state dir."""
+    config = make_config(tmp_path, VAULT)
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.setattr(mounts.privilege, "effective_root", lambda: True)
+    monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
+    monkeypatch.setattr(mounts.secrets, "token_hex", lambda _n: "deadbeef")
+    created = _fake_root_stage_tree(monkeypatch)
+    remote = _install_fake_remote(monkeypatch)
+    root_calls = _install_fake_root(monkeypatch)
+    chowned: list[Path] = []
+    monkeypatch.setattr(mounts.privilege, "chown_invoking", chowned.append)
+
+    mounts.action_mount(config, "vault", f"{source}:/home/user/src")
+
+    stage = Path("/run/tartarus-mounts/vault/deadbeef")
+    assert stage in created
+    assert mounts.staging_root(config, "vault") == stage.parent
+    record = mounts.read_state(config, "vault")[0]
+    assert record["id"] == "deadbeef"
+    assert record["stage"] == str(stage)
+    assert root_calls == [
+        [process.host_bin("mount"), "--bind", str(source.resolve()), str(stage)]
+    ]
+    assert remote[1] == [
+        mounts.MOUNT_HELPER,
+        "mount",
+        "deadbeef",
+        "/home/user/src",
+        "rw",
+    ]
+    # The state file still lives (and stays chowned) in the user's state dir.
+    state = tmp_path / "vault" / mounts.STATE_NAME
+    assert state.is_file()
+    assert state in chowned
+    assert all(mounts.ROOT_STAGING_ROOT not in path.parents for path in chowned)
+    assert not (tmp_path / "vault" / mounts.STAGING_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    ["base-symlink", "guest-symlink", "guest-uid", "guest-writable"],
+)
+def test_mount_vm_refuses_an_untrusted_root_staging_tree(
+    monkeypatch, tmp_path, hostile
+):
+    """A /run staging component root cannot trust is refused before any bind."""
+    config = make_config(tmp_path, VAULT)
+    source = tmp_path / "src"
+    source.mkdir()
+    base = mounts.ROOT_STAGING_ROOT
+    paths = {
+        "base-symlink": (base, _stat_result(stat.S_IFLNK | 0o777, 0)),
+        "guest-symlink": (base / "vault", _stat_result(stat.S_IFLNK | 0o777, 0)),
+        "guest-uid": (base / "vault", _stat_result(stat.S_IFDIR | 0o755, 4242)),
+        "guest-writable": (base / "vault", _stat_result(stat.S_IFDIR | 0o777, 0)),
+    }
+    path, info = paths[hostile]
+    monkeypatch.setattr(mounts.privilege, "effective_root", lambda: True)
+    monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
+    monkeypatch.setattr(mounts.secrets, "token_hex", lambda _n: "deadbeef")
+    _fake_root_stage_tree(monkeypatch, {path: info})
+    _install_fake_remote(monkeypatch)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("bound onto an untrusted root staging tree"),
+    )
+
+    with pytest.raises(TartarusError, match="refusing to (stage in|bind onto)"):
+        mounts.action_mount(config, "vault", f"{source}:/home/user/src")
+
+    assert mounts.read_state(config, "vault") == []
+
+
+def test_cleanup_vm_mounts_releases_a_run_stage_under_root(monkeypatch, tmp_path):
+    """A stage recorded under /run must stay releasable by a root cleanup."""
+    config = make_config(tmp_path, VAULT)
+    stage = Path("/run/tartarus-mounts/vault/deadbeef")
+    monkeypatch.setattr(mounts.privilege, "effective_root", lambda: True)
+    _fake_root_stage_tree(monkeypatch)
+    mounts.write_state(config, "vault", [{"id": "deadbeef", "stage": str(stage)}])
+    root_calls = _install_fake_root_mounts(monkeypatch, {stage})
+
+    assert mounts.cleanup_vm_mounts(config, "vault") == 0
+
+    assert [process.host_bin("umount"), str(stage)] in root_calls
+    assert not mounts.state_path(config, "vault").exists()
 
 
 def test_unmount_vm_running_calls_helper_and_releases_stage(monkeypatch, tmp_path):
@@ -560,14 +899,14 @@ def test_unmount_vm_running_calls_helper_and_releases_stage(monkeypatch, tmp_pat
     }
     monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: True)
     remote = _install_fake_remote(monkeypatch)
-    sudo = _install_fake_sudo_mounts(monkeypatch, {stage})
+    root_calls = _install_fake_root_mounts(monkeypatch, {stage})
 
     mounts._unmount_vm(config, "vault", record)
 
     assert remote == [
         [mounts.MOUNT_HELPER, "umount", "/home/user/src"],
     ]
-    assert ["umount", str(stage)] in sudo
+    assert [process.host_bin("umount"), str(stage)] in root_calls
     assert not stage.exists()
 
 
@@ -587,12 +926,12 @@ def test_unmount_vm_guest_down_skips_helper_but_releases_stage(monkeypatch, tmp_
         "run_remote",
         lambda *_a, **_k: pytest.fail("must not run the guest helper when down"),
     )
-    sudo = _install_fake_sudo(monkeypatch)
+    root_calls = _install_fake_root(monkeypatch)
     monkeypatch.setattr(mounts.os.path, "ismount", lambda _path: False)
 
     mounts._unmount_vm(config, "vault", record)
 
-    assert sudo == []
+    assert root_calls == []
     assert not stage.exists()
 
 
@@ -608,11 +947,12 @@ def test_release_stage_never_deletes_through_a_live_mount(monkeypatch, tmp_path)
     precious.write_text("data", encoding="utf-8")
 
     monkeypatch.setattr(mounts.os.path, "ismount", lambda _path: True)
-    monkeypatch.setattr(
-        mounts.process,
-        "run_sudo_capture",
-        lambda cmd, **_k: _completed(cmd, 1, stderr="target is busy"),
-    )
+
+    def _run(cmd, **_kwargs):
+        _assert_no_sudo(cmd, "release stage")
+        return _completed(cmd, 1, stderr="target is busy")
+
+    monkeypatch.setattr(mounts.process, "run_root_capture", _run)
     warnings: list[str] = []
     monkeypatch.setattr(mounts, "warn", warnings.append)
 
@@ -621,6 +961,26 @@ def test_release_stage_never_deletes_through_a_live_mount(monkeypatch, tmp_path)
     assert precious.exists()
     assert stage.exists()
     assert warnings and "leaving it in place" in warnings[0]
+
+
+def test_release_stage_leaves_a_live_mount_for_a_plain_user(monkeypatch, tmp_path):
+    """A non-root cleanup must not escalate: it warns with the exact command."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setattr(mounts.os.path, "ismount", lambda _path: True)
+    monkeypatch.setattr(mounts.privilege, "is_root", lambda: False)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("a non-root release must not run a host command"),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(mounts, "warn", warnings.append)
+
+    assert mounts._release_stage(stage) is False
+
+    assert stage.exists()
+    assert warnings and "sudo tartarus unmount" in warnings[0]
 
 
 def test_unmount_vm_refuses_a_stage_outside_the_staging_root(monkeypatch, tmp_path):
@@ -636,7 +996,7 @@ def test_unmount_vm_refuses_a_stage_outside_the_staging_root(monkeypatch, tmp_pa
     monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: False)
     monkeypatch.setattr(
         mounts.process,
-        "run_sudo_capture",
+        "run_root_capture",
         lambda *_a, **_k: pytest.fail("must not touch a path outside staging"),
     )
     warnings: list[str] = []
@@ -753,7 +1113,10 @@ def test_container_leader_uses_machinectl(monkeypatch):
     monkeypatch.setattr(mounts.subprocess, "run", _run)
 
     assert mounts.container_leader("box") == 123
-    assert calls == [["machinectl", "show", "box", "-p", "Leader", "--value"]]
+    assert calls == [
+        [process.host_bin("machinectl"), "show", "box", "-p", "Leader", "--value"]
+    ]
+    assert calls[0][0].startswith("/")
 
 
 def test_container_leader_falls_back_to_systemctl_and_children(monkeypatch):
@@ -761,7 +1124,7 @@ def test_container_leader_falls_back_to_systemctl_and_children(monkeypatch):
 
     def _run(argv, **_kwargs):
         calls.append(argv)
-        if argv[0] == "machinectl":
+        if Path(argv[0]).name == "machinectl":
             return _completed_full(argv, 1, stderr="no machinectl")
         return _completed_full(argv, 0, stdout="456\n")
 
@@ -769,9 +1132,10 @@ def test_container_leader_falls_back_to_systemctl_and_children(monkeypatch):
     monkeypatch.setattr(mounts, "_first_child_pid", lambda pid: 789 if pid == 456 else 0)
 
     assert mounts.container_leader("box") == 789
-    assert [call[0] for call in calls] == ["machinectl", "systemctl"]
+    assert [Path(call[0]).name for call in calls] == ["machinectl", "systemctl"]
+    assert all(call[0].startswith("/") for call in calls)
     assert calls[1] == [
-        "systemctl",
+        process.host_bin("systemctl"),
         "show",
         "-p",
         "MainPID",
@@ -782,7 +1146,7 @@ def test_container_leader_falls_back_to_systemctl_and_children(monkeypatch):
 
 def test_container_leader_falls_back_to_monitor_when_no_child(monkeypatch):
     def _run(argv, **_kwargs):
-        if argv[0] == "machinectl":
+        if Path(argv[0]).name == "machinectl":
             return _completed_full(argv, 1)
         return _completed_full(argv, 0, stdout="456\n")
 
@@ -802,20 +1166,26 @@ def test_container_leader_raises_when_both_fail(monkeypatch):
         mounts.container_leader("box")
 
 
-def test_namespace_run_builds_nsenter_with_preserved_fds(monkeypatch):
+def test_namespace_run_builds_nsenter_without_a_preserve_fds_prefix(monkeypatch):
     calls: list[tuple[list[str], dict]] = []
 
     def _run(cmd, **kwargs):
+        _assert_no_sudo(cmd, "namespace runner")
         calls.append((cmd, kwargs))
         return _completed_full(cmd, 0)
 
-    monkeypatch.setattr(mounts.process, "run_sudo_capture", _run)
+    monkeypatch.setattr(mounts.process, "run_root_capture", _run)
 
     mounts._namespace_run(42, ["umount", "/mnt"], preserve_fds=(5,))
 
     cmd, kwargs = calls[0]
-    assert cmd[0] == "--preserve-fds=3"
-    assert cmd[1:5] == ["nsenter", "-t", "42", "-m"]
+    # Running as root directly (no sudo in between) means fds are never
+    # renumbered, so the argv starts at the absolute binary and forwards
+    # pass_fds as-is.
+    assert cmd[0] == process.host_bin("nsenter")
+    assert cmd[0].startswith("/")
+    assert cmd[1:5] == ["-t", "42", "-m", "-U"]
+    assert not any("preserve-fds" in part for part in cmd)
     assert cmd[-3:] == ["--", "umount", "/mnt"]
     assert kwargs == {"pass_fds": (5,)}
 
@@ -1181,13 +1551,13 @@ def test_cleanup_vm_mounts_releases_recorded_stages(monkeypatch, tmp_path):
             {"id": "b2", "stage": str(plain)},
         ],
     )
-    sudo = _install_fake_sudo_mounts(monkeypatch, {mounted})
+    root_calls = _install_fake_root_mounts(monkeypatch, {mounted})
 
     mounts.cleanup_vm_mounts(config, "vault")
 
-    assert ["umount", str(mounted)] in sudo
-    sudo_flat = [" ".join(call) for call in sudo]
-    assert all(str(plain) not in call for call in sudo_flat)
+    assert [process.host_bin("umount"), str(mounted)] in root_calls
+    root_flat = [" ".join(call) for call in root_calls]
+    assert all(str(plain) not in call for call in root_flat)
     assert not mounted.exists()
     assert not plain.exists()
     assert not mounts.state_path(config, "vault").exists()
@@ -1198,11 +1568,11 @@ def test_cleanup_vm_mounts_removes_untracked_leftover(monkeypatch, tmp_path):
     root = mounts.staging_root(config, "vault")
     leftover = root / "leftover"
     leftover.mkdir(parents=True)
-    sudo = _install_fake_sudo_mounts(monkeypatch, {leftover})
+    root_calls = _install_fake_root_mounts(monkeypatch, {leftover})
 
     mounts.cleanup_vm_mounts(config, "vault")
 
-    assert ["umount", str(leftover)] in sudo
+    assert [process.host_bin("umount"), str(leftover)] in root_calls
     assert not leftover.exists()
     assert not mounts.state_path(config, "vault").exists()
 
@@ -1218,7 +1588,7 @@ def test_cleanup_vm_mounts_ignores_a_stage_outside_the_staging_root(
     mounts.write_state(config, "vault", [{"id": "x", "stage": str(outside)}])
     monkeypatch.setattr(
         mounts.process,
-        "run_sudo_capture",
+        "run_root_capture",
         lambda *_a, **_k: pytest.fail("must not touch a path outside staging"),
     )
     warnings: list[str] = []
@@ -1234,8 +1604,8 @@ def test_cleanup_vm_mounts_nothing_is_a_noop(monkeypatch, tmp_path):
     monkeypatch.setattr(mounts.os.path, "ismount", lambda _path: False)
     monkeypatch.setattr(
         mounts.process,
-        "run_sudo_capture",
-        lambda *_a, **_k: pytest.fail("sudo ran with nothing to clean"),
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("a privileged command ran with nothing to clean"),
     )
 
     mounts.cleanup_vm_mounts(config, "vault")
@@ -1259,3 +1629,208 @@ def test_cleanup_container_mounts_removes_state_and_staging(tmp_path):
 
     # Idempotent second pass.
     mounts.cleanup_container_mounts(config, "box")
+
+
+# --- hostile input: names, binaries and paths from user state -------------
+
+#: Values a caller could pass where a guest name is expected.
+HOSTILE_NAMES = ["../../etc", "x;id", "-oProxyCommand=calc", ""]
+
+
+def _poison_path(monkeypatch, tmp_path: Path, *tools: str) -> Path:
+    """Put fake executables of ``tools`` first in ``PATH`` and return their dir."""
+    fake_dir = tmp_path / "poisoned-bin"
+    fake_dir.mkdir()
+    for tool in tools:
+        fake = fake_dir / tool
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    process.host_bin.cache_clear()
+    return fake_dir
+
+
+@pytest.mark.parametrize("name", HOSTILE_NAMES)
+def test_hostile_guest_name_is_refused_before_any_child(monkeypatch, tmp_path, name):
+    """`mount`/`unmount` validate the name before parsing a spec or running root."""
+    config = make_config(tmp_path, VAULT)
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.setattr(mounts.privilege, "is_root", lambda: True)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail(f"a hostile name '{name}' launched a host command"),
+    )
+    monkeypatch.setattr(
+        mounts.ssh,
+        "run_remote",
+        lambda *_a, **_k: pytest.fail(f"a hostile name '{name}' reached the guest"),
+    )
+
+    with pytest.raises(TartarusError) as exc:
+        mounts.action_mount(config, name, f"{source}:/home/user/src")
+    assert "guest name" in str(exc.value)
+
+    with pytest.raises(TartarusError):
+        mounts.action_unmount(config, name, "/home/user/src")
+
+
+def test_poisoned_path_does_not_select_the_root_umount(monkeypatch, tmp_path):
+    """A fake `umount` earlier in PATH must never be what root executes."""
+    fake_dir = _poison_path(monkeypatch, tmp_path, "umount", "mount")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    root_calls = _install_fake_root_mounts(monkeypatch, {stage})
+
+    assert mounts._release_stage(stage) is True
+
+    argv = root_calls[0]
+    assert argv[0] == process.host_bin("umount")
+    assert argv[0].startswith("/")
+    assert not argv[0].startswith(str(fake_dir))
+
+
+def test_unmount_vm_refuses_a_symlinked_stage(monkeypatch, tmp_path):
+    """A stage that resolves outside the staging root is never unmounted."""
+    config = make_config(tmp_path, VAULT)
+    root = mounts.staging_root(config, "vault")
+    root.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    precious = elsewhere / "keep.txt"
+    precious.write_text("data", encoding="utf-8")
+    link = root / "deadbeef"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    record = {
+        "id": "deadbeef",
+        "kind": "vm",
+        "target": "/home/user/src",
+        "stage": str(link),
+    }
+    monkeypatch.setattr(mounts.ssh, "is_running", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        mounts.process,
+        "run_root_capture",
+        lambda *_a, **_k: pytest.fail("must not umount a symlinked stage"),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(mounts, "warn", warnings.append)
+
+    mounts._unmount_vm(config, "vault", record)
+
+    assert precious.exists()
+    assert any("unexpected staging path" in message for message in warnings)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "relative/path",
+        "/home/user/../etc",
+        "/run/tartarus-mount/staging/x",
+        "/",
+        None,
+        7,
+    ],
+)
+def test_unmount_container_refuses_a_tampered_target(monkeypatch, tmp_path, target):
+    """A tampered state target raises before any `umount` in the namespace."""
+    config = make_config(tmp_path, BOX)
+    _container_ready(monkeypatch, running=True)
+    monkeypatch.setattr(
+        mounts,
+        "container_leader",
+        lambda _name: pytest.fail("leader resolved for a tampered target"),
+    )
+    monkeypatch.setattr(
+        mounts,
+        "_namespace_run",
+        lambda *_a, **_k: pytest.fail("umount ran for a tampered target"),
+    )
+    record = {
+        "id": "deadbeef",
+        "kind": "container",
+        "target": target,
+        "mode": "rw",
+        "stage": "/run/tartarus-mount/staging/deadbeef",
+    }
+
+    with pytest.raises(TartarusError):
+        mounts._unmount_container(config, "box", record)
+
+
+# --- the state file is user-writable, so root must not follow it ----------
+
+
+class _FakeInvoking:
+    """The subset of ``InvokingUser`` the state-file guard reads."""
+
+    def __init__(self, *, uid: int, home: Path) -> None:
+        self.uid = uid
+        self.home = home
+
+
+def _sudoed_as(monkeypatch, *, uid: int, home: Path) -> None:
+    """Pretend this process reached ``mounts`` through ``sudo`` from ``home``."""
+    monkeypatch.setattr(mounts.privilege, "is_sudoed", lambda: True)
+    monkeypatch.setattr(
+        mounts.privilege,
+        "invoking_user",
+        lambda: _FakeInvoking(uid=uid, home=home),
+    )
+
+
+def test_write_state_refuses_a_state_root_outside_the_invoking_home(
+    monkeypatch, tmp_path
+):
+    """The `--state-root` refusal in config.py must hold at the writer too."""
+    config = make_config(tmp_path / "state")
+    _sudoed_as(monkeypatch, uid=os.getuid(), home=tmp_path / "home")
+
+    with pytest.raises(TartarusError, match="derived from the invoking user"):
+        mounts.write_state(config, "vault", [])
+
+    assert not (tmp_path / "state").exists()
+
+
+def test_write_state_refuses_a_symlinked_state_dir(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "vault").symlink_to(outside, target_is_directory=True)
+    _sudoed_as(monkeypatch, uid=os.getuid(), home=tmp_path)
+
+    with pytest.raises(TartarusError, match="symlink"):
+        mounts.write_state(config, "vault", [])
+
+    assert list(outside.iterdir()) == []
+
+
+def test_write_state_refuses_a_group_or_world_writable_state_file(
+    monkeypatch, tmp_path
+):
+    config = make_config(tmp_path)
+    path = tmp_path / "vault" / mounts.STATE_NAME
+    path.parent.mkdir(parents=True)
+    path.write_text("[]", encoding="utf-8")
+    path.chmod(0o666)
+    _sudoed_as(monkeypatch, uid=os.getuid(), home=tmp_path)
+
+    with pytest.raises(TartarusError, match="world-writable"):
+        mounts.write_state(config, "vault", [])
+
+
+def test_write_state_refuses_a_state_file_owned_by_another_user(
+    monkeypatch, tmp_path
+):
+    config = make_config(tmp_path)
+    path = tmp_path / "vault" / mounts.STATE_NAME
+    path.parent.mkdir(parents=True)
+    path.write_text("[]", encoding="utf-8")
+    path.chmod(0o600)
+    # A uid the file is not owned by stands in for another account's file.
+    _sudoed_as(monkeypatch, uid=os.getuid() + 4242, home=tmp_path)
+
+    with pytest.raises(TartarusError, match="owned by uid"):
+        mounts.write_state(config, "vault", [])

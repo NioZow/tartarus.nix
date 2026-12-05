@@ -83,6 +83,10 @@
   # its CA-signed host key in place (the material is host-root-owned, so sshd
   # accepts it). `sharedFolder` and user `shares` are bind-mounted from their
   # host sources, exactly as the old hand-written container module did.
+  #
+  # `/var/lib/tartarus/persist` is the guest's persistent data directory:
+  # writable, created by the CLI on the first start (`ctn.ensure_data_dir`) at
+  # `<dataRoot>/<name>`, and wiped only by `tartarus destroy`.
   mkBindMounts = name: g:
     {
       "/etc/tartarus/ssh" = {
@@ -93,11 +97,28 @@
         hostPath = "${x509Machines}/containers/${name}";
         isReadOnly = true;
       };
+      "/var/lib/tartarus/persist" = {
+        hostPath = "${config.tartarus.dataRoot}/${name}";
+        isReadOnly = false;
+      };
     }
     // optionalAttrs (g.sharedFolder or false) {
       "/home/user/shared" = {
         hostPath = "${homeDir}/shared/${name}";
         isReadOnly = false;
+      };
+    }
+    // {
+      # The host's live resolver file, bound over the container's own so DNS
+      # tracks whichever NetworkManager profile the host is on. It is applied
+      # before the user `shares` below, so a declared share on this mount point
+      # wins instead of being clobbered. `idmap = false` because a resolv.conf
+      # carries no meaningful UID mapping (nspawn rejects `:idmap` on filesystems
+      # without ID-mapped-mount support).
+      "/etc/resolv.conf" = {
+        hostPath = "/etc/resolv.conf";
+        isReadOnly = true;
+        idmap = false;
       };
     }
     // listToAttrs (map (s: let
@@ -144,7 +165,13 @@ in {
         privateNetwork = true;
         privateUsers = privateUsers;
         hostBridge = bridge;
-        inherit (bindSpec) bindMounts extraFlags;
+        inherit (bindSpec) bindMounts;
+        # nspawn passthroughs declared per guest. `extraFlags` *appends* to the
+        # bind-mount flags the `privateUsers` path derives (never shadows them).
+        # Read from the guest definition: `g` (the derived instance record) does
+        # not carry them.
+        inherit (config.tartarus.guests.${name}.container) allowedDevices additionalCapabilities enableTun;
+        extraFlags = bindSpec.extraFlags ++ config.tartarus.guests.${name}.container.extraFlags;
         # `config` is a single NixOS module (nixos-containers.nix appends it
         # to the eval-config module list). Pin `nixpkgs.pkgs` to the host's
         # already-overlaid pkgs so the consumer's overlays survive the

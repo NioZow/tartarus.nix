@@ -92,16 +92,33 @@ tartarus spawn vault --name scratch
 Numbered instances (`vault-2`) and the `.trs` SSH suffix resolve back to their
 base template, so every command accepts either name.
 
+A spawned instance is not a blank guest: it inherits its template's
+registration (private users, the CA binds, the persistent-data bind and every
+declared share), gets its own CA material and its own
+`~/.ssh/config.d/runtime/<name>` alias, so `ssh vault-2` works like `ssh vault`.
+`--mount` adds a share at spawn time, and `tartarus destroy` removes the
+instance's per-container profile along with it.
+
 ## Ad-hoc shares at launch
 
-MicroVMs accept repeatable `--mount HOST_PATH:GUEST_PATH` shares at launch time:
+`--mount HOST_PATH:GUEST_PATH[:ro]` is repeatable, and `spawn`, `start` and
+`build` all accept it. What it does depends on the kind of guest:
+
+| Kind | Effect of `--mount` |
+|------|---------------------|
+| Container | `spawn` writes it into the instance's `EXTRA_NSPAWN_FLAGS`, so it becomes one more nspawn bind, fixed for the instance's whole life |
+| MicroVM | `start`/`build` pass it to the generated derivation, so it forces a rebuild and is fixed at boot |
 
 ```bash
-tartarus start vault --mount ~/src:/home/user/src
+tartarus spawn vault --mount ~/src:/home/user/src:ro    # container: recorded in the registration
+tartarus start vault --mount ~/src:/home/user/src       # MicroVM: changes the derivation
 ```
 
-`--mount` changes the generated derivation, so it forces a rebuild, and the
-share is fixed at boot.
+A spawned container instance therefore needs no `--mount` on `start`: the bind
+is already in its registration, next to the shares it inherited from the
+template. A writable inherited share whose host directory does not exist yet
+under your home, such as `~/shared/<instance>`, is created at spawn time, since
+nspawn refuses a bind source that is missing.
 
 ## Runtime mounts
 

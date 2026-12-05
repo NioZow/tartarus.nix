@@ -76,7 +76,7 @@ tartarus list [-c|--vm] [-t] [--json]   # alias: ls
 tartarus status [name]
 tartarus start <name> [-u] [--mount HOST:GUEST]
 tartarus build <name> [-u]
-tartarus spawn <template> [--name N]
+tartarus spawn <template> [--name N] [--mount HOST:GUEST[:ro]]
 tartarus stop <name> [--purge]
 tartarus restart <name> [-u]
 tartarus mount <guest> HOST:GUEST [-r|--read-only|--overlay] [--no-idmap]

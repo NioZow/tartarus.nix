@@ -4,13 +4,18 @@ This module implements ``tartarus mount``, ``tartarus unmount`` and
 ``tartarus mounts``: spec parsing, target validation, the per-guest
 runtime-mount state file, listing/status, and lifecycle cleanup.
 
-For VMs, mount records are staged on the host with ``sudo mount --bind`` and
+For VMs, mount records are staged on the host with a ``mount --bind`` and
 attached inside the guest through the ``tartarus-mount`` helper. For
 containers, records are staged under the guest root and attached inside the
 container's mount namespace (with idmapped binds when ownership requires it,
 and an overlay view for read-write mounts of read-only shares). Successful
 mounts are recorded with ``id``, ``kind``, ``source``, ``target``, ``mode``
 and (for VMs) ``stage``; unmounting and guest teardown release the stages.
+
+``mount`` and ``unmount`` are root-gated: staging a host bind and the
+``nsenter`` into a container's mount namespace both need euid 0. The read-only
+``mounts`` listing stays unprivileged. Nothing here escalates; a human runs
+``sudo tartarus mount …`` and the root-only runner re-checks the gate.
 """
 
 from __future__ import annotations
@@ -19,17 +24,25 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 
-from . import ctn, process, ssh, system
+from . import ctn, process, privilege, ssh, system
 from .config import Config
 from .errors import TartarusError
 from .output import ok, print_table, warn
 
 STATE_NAME = "runtime-mounts.json"
 STAGING_NAME = "mounts"
+
+# Root staging lives on the ``/run`` tmpfs: recreated at boot, root-owned, and
+# with no user-writable directory above it, so the invoking user can neither
+# rename a root-created stage nor replace it with a symlink between the trust
+# check and the ``mount --bind`` that follows.
+ROOT_STAGING_ROOT = Path("/run/tartarus-mounts")
+
 RESERVED_TARGETS = ("/", "/proc", "/sys", "/dev", "/run/tartarus-mount")
 
 MOUNT_HELPER = "/run/current-system/sw/bin/tartarus-mount"
@@ -140,7 +153,17 @@ def resolve_mode(*, read_only: bool, overlay: bool) -> str:
 
 
 def staging_root(config: Config, name: str) -> Path:
-    """Host staging directory shared with the guest (``<state>/<name>/mounts``)."""
+    """This guest's host staging base for the current privilege level.
+
+    A real root run stages inside the root-owned ``/run/tartarus-mounts``
+    tmpfs. Staging under the invoking user's state directory would leave the
+    stage's parent writable by that user, who could then rename or replace the
+    root-created stage between the trust check and the bind. An unprivileged
+    run cannot stage at all and keeps the per-user directory, which is also
+    where the state file always lives.
+    """
+    if privilege.effective_root():
+        return ROOT_STAGING_ROOT / name
     return config.state_dir(name) / STAGING_NAME
 
 
@@ -150,16 +173,102 @@ def state_path(config: Config, name: str) -> Path:
 
 
 def _expected_stage(config: Config, name: str, stage: Path) -> bool:
-    """Whether ``stage`` is a direct child of this guest's staging root.
+    """Whether ``stage`` is a safe, strict descendant of this guest's staging root.
 
-    State files are plain JSON; refusing paths outside the staging root keeps
-    a corrupted record from making us unmount or remove an unrelated path.
+    State files are plain JSON inside a user-writable directory, so every path
+    read back from one is untrusted: a corrupted or tampered record must never
+    make root unmount or remove an unrelated path. Both sides are compared
+    through :func:`os.path.realpath`, so a symlink cannot redirect a stage inside
+    the staging root to a path outside it, the final component of ``stage`` may
+    not itself be a symlink, and the stage must be a strict descendant of the
+    root (never the root itself).
     """
-    root = staging_root(config, name)
+    root = os.path.realpath(staging_root(config, name))
     try:
-        return Path(stage).resolve().parent == root.resolve()
+        resolved = os.path.realpath(stage)
     except OSError:
         return False
+    if resolved == root or not resolved.startswith(root + os.sep):
+        return False
+    return not os.path.islink(stage)
+
+
+def validated_record_target(record: dict) -> str:
+    """Return a runtime-mount record's guest target after validating it.
+
+    ``record["target"]`` comes from the state file, which lives in a directory
+    the invoking user owns and can rewrite between the mount and the unmount.
+    The target therefore has to be an absolute, already-normalized, non-reserved
+    guest path before it is handed to ``umount`` inside the container's
+    namespace; anything else (a relative path, ``..`` components, a reserved
+    mechanism path, a non-string) raises
+    :class:`~tartarus.errors.TartarusError` and the unmount never runs.
+    """
+    raw = record.get("target")
+    if not isinstance(raw, str) or not raw:
+        raise TartarusError(f"runtime-mount record has no usable target: {raw!r}")
+    normalized = validate_target(raw)
+    if normalized != raw:
+        raise TartarusError(
+            "refusing to unmount a runtime-mount target that is not in normal "
+            f"form: {raw!r} (normalizes to {normalized!r})"
+        )
+    return normalized
+
+
+def _assert_state_file_trusted(config: Config, name: str) -> None:
+    """Refuse a runtime-mount state root or file that root must not follow.
+
+    ``config.py`` already refuses a ``--state-root`` override at the CLI, but
+    ``TARTARUS_STATE_ROOT`` and a hand-built :class:`~tartarus.config.Config`
+    reach this module unfiltered, while :func:`write_state` creates the
+    directory and replaces the file as root. Under ``sudo`` the state root must
+    therefore still resolve inside the invoking user's home, neither it nor the
+    guest's state directory may be a symlink, and an existing state file must be
+    owned by that user and be neither group- nor world-writable. Raises
+    :class:`~tartarus.errors.TartarusError` otherwise; a non-sudoed run is
+    unaffected because it can only write where it already owns the tree.
+    """
+    if not privilege.is_sudoed():
+        return
+
+    user = privilege.invoking_user()
+    state_root = Path(os.path.realpath(config.state_root))
+    home = Path(os.path.realpath(user.home))
+    if state_root != home and home not in state_root.parents:
+        raise TartarusError(
+            f"refusing to write runtime-mount state under root in {state_root}: "
+            "the state root must be derived from the invoking user's account "
+            "(--state-root and TARTARUS_STATE_ROOT are not honoured under sudo)"
+        )
+
+    path = state_path(config, name)
+    if os.path.islink(config.state_root) or os.path.islink(path.parent):
+        raise TartarusError(
+            "refusing to write runtime-mount state through the symlink "
+            f"{path.parent}"
+        )
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TartarusError(
+            f"cannot inspect the runtime-mount state file {path}: {exc}"
+        ) from exc
+
+    if info.st_uid != user.uid:
+        raise TartarusError(
+            f"refusing to replace {path}: it is owned by uid {info.st_uid}, not "
+            f"by the invoking user (uid {user.uid})"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        raise TartarusError(
+            f"refusing to replace {path}: it is group- or world-writable "
+            f"(mode {mode:04o})"
+        )
 
 
 def read_state(config: Config, name: str) -> list[dict]:
@@ -175,8 +284,15 @@ def read_state(config: Config, name: str) -> list[dict]:
 
 
 def write_state(config: Config, name: str, entries: list[dict]) -> None:
-    """Atomically replace the guest's state file with ``entries`` (mode 0600)."""
+    """Atomically replace the guest's state file with ``entries`` (mode 0600).
+
+    A root-gated ``tartarus mount`` creates this file inside the invoking
+    user's state directory, so both the file and the directory that holds it
+    are handed back to the invoking user immediately (the ownership rule in the
+    root-gating plan). ``chown_invoking`` is a no-op for an unprivileged run.
+    """
     path = state_path(config, name)
+    _assert_state_file_trusted(config, name)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(
@@ -188,6 +304,8 @@ def write_state(config: Config, name: str, entries: list[dict]) -> None:
             fh.write("\n")
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
+        privilege.chown_invoking(path)
+        privilege.chown_invoking(path.parent)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -269,6 +387,7 @@ def collect_mounts(config: Config, name: str | None = None) -> list[dict]:
     return records
 
 
+@privilege.require_root
 def action_mount(
     config: Config,
     name: str,
@@ -279,7 +398,14 @@ def action_mount(
     overlay: bool = False,
     no_idmap: bool = False,
 ) -> None:
-    """Implement ``tartarus mount``."""
+    """Implement ``tartarus mount`` (root only).
+
+    Both guest kinds need euid 0: a VM mount stages a ``mount --bind`` on the
+    host, and a container mount ``nsenter``s into the container's mount and
+    user namespaces. Refusing up front keeps a non-root run from failing
+    halfway through with a partially staged bind.
+    """
+    name = ctn.validate_guest_name(name)
     source, target = parse_spec(spec)
     mode = resolve_mode(read_only=read_only, overlay=overlay)
 
@@ -299,8 +425,16 @@ def action_mount(
     ok(f"Mounted {source} at {target} on '{name}' ({mode}).")
 
 
+@privilege.require_root
 def action_unmount(config: Config, name: str, target: str, *, kind: str = "vm") -> None:
-    """Implement ``tartarus unmount`` (alias ``umount``)."""
+    """Implement ``tartarus unmount`` (alias ``umount``), root only.
+
+    Releasing a staging bind and unmounting inside a container's namespace both
+    need euid 0. A staged bind that a non-root ``stop`` could not release is
+    released here, which is what the "leaving staging mount …" warning points
+    the user at.
+    """
+    name = ctn.validate_guest_name(name)
     target = validate_target(target)
     record = find_record(config, name, target)
     if record is None:
@@ -411,10 +545,12 @@ def cleanup_vm_mounts(config: Config, name: str) -> int:
 def _release_stage(stage: Path) -> bool:
     """Release a host staging bind (if any) and remove its directory.
 
-    Only invokes ``sudo`` when the path is actually a mountpoint, so cleanup
-    never prompts when there is nothing to release. Returns ``True`` when the
-    stage is gone (or was never mounted), ``False`` when it had to be left in
-    place.
+    Only touches a path that is actually a mountpoint, so cleanup never asks
+    for privilege when there is nothing to release. Nothing here escalates: as
+    root the bind is unmounted through the root-only runner, and as a plain user
+    the stage is left in place with the exact ``sudo tartarus unmount`` command
+    that releases it. Returns ``True`` when the stage is gone (or was never
+    mounted), ``False`` when it had to be left in place.
 
     The directory is removed with a non-recursive ``rmdir`` only once it is
     confirmed to be unmounted. Recursively deleting a stage that is still a
@@ -422,9 +558,17 @@ def _release_stage(stage: Path) -> bool:
     contents, so an unreleasable stage is deliberately left in place.
     """
     if os.path.ismount(stage):
-        result = process.run_sudo_capture(["umount", str(stage)])
+        if not privilege.is_root():
+            warn(
+                f"leaving staging mount {stage}; release it with "
+                "`sudo tartarus unmount <guest> <guest-path>`"
+            )
+            return False
+        result = process.run_root_capture([process.host_bin("umount"), str(stage)])
         if result.returncode != 0:
-            process.run_sudo_capture(["umount", "-l", str(stage)])
+            process.run_root_capture(
+                [process.host_bin("umount"), "-l", str(stage)]
+            )
         if os.path.ismount(stage):
             detail = (result.stderr or result.stdout or "").strip()
             warn(
@@ -443,10 +587,181 @@ def _release_stage(stage: Path) -> bool:
     return True
 
 
+def _allocate_stage(root: Path) -> tuple[str, Path]:
+    """Create one fresh staging directory under ``root``, returning its id and path.
+
+    The directory is created by root and deliberately *not* handed to the
+    invoking user. An entry inside ``root`` can only be unlinked or renamed by
+    whoever may write to ``root`` itself, so an entry the user owned could be
+    swapped for a symlink between its creation and the ``mount --bind`` that
+    follows. Mode 0755 keeps it traversable and readable for the invoking user
+    and the guest without ever being writable by them.
+    """
+    for _ in range(10):
+        identifier = secrets.token_hex(4)
+        candidate = root / identifier
+        try:
+            candidate.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        os.chmod(candidate, 0o755)
+        return identifier, candidate
+    raise TartarusError(
+        f"could not allocate a unique staging directory under {root}"
+    )
+
+
+def _assert_root_component(path: Path) -> None:
+    """Refuse one component of the root staging tree root must not stage in.
+
+    Every directory between ``/run`` and a stage is checked, not only the stage
+    itself: a component that is a symlink, a plain file, owned by any uid but
+    root, or group- or world-writable could be re-pointed or replaced by the
+    invoking user, which is the race the root-owned tree exists to close.
+    ``lstat`` never follows a link, so a symlinked component is reported as a
+    link and rejected by the directory test.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise TartarusError(
+            f"cannot inspect the staging directory {path}: {exc}"
+        ) from exc
+
+    if not stat.S_ISDIR(info.st_mode):
+        raise TartarusError(
+            f"refusing to stage in {path}: it is not a real directory "
+            "(a symlink or a file cannot be trusted as a staging path)"
+        )
+    if info.st_uid != 0:
+        raise TartarusError(
+            f"refusing to stage in {path}: it is owned by uid {info.st_uid}, "
+            "not by root"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        raise TartarusError(
+            f"refusing to stage in {path}: it is group- or world-writable "
+            f"(mode {mode:04o})"
+        )
+
+
+def _assert_root_stage_chain(stage: Path) -> None:
+    """Validate every component from ``/run/tartarus-mounts`` down to ``stage``.
+
+    Because no component of the chain is writable by the invoking user, that
+    user cannot rename or replace ``stage`` between this check and the
+    ``mount --bind`` that follows. The explicit walk states that property
+    instead of inferring it from the immediate parent's mode alone.
+    """
+    try:
+        parts = stage.relative_to(ROOT_STAGING_ROOT).parts
+    except ValueError:
+        raise TartarusError(
+            f"refusing to stage in {stage}: it is not inside {ROOT_STAGING_ROOT}"
+        ) from None
+
+    current = ROOT_STAGING_ROOT
+    _assert_root_component(current)
+    for part in parts:
+        current = current / part
+        _assert_root_component(current)
+
+
+def _prepare_root_staging(name: str) -> Path:
+    """Create ``/run/tartarus-mounts/<name>`` as root and prove it is root's.
+
+    Each component is created by root with an explicit 0755 (``mkdir``'s mode
+    argument is masked by the umask) and then re-checked through
+    :func:`_assert_root_stage_chain`, so a hostile component planted before the
+    first mount is refused rather than reused. A failure raises instead of
+    falling back to the user-writable state directory.
+    """
+    name = ctn.validate_guest_name(name)
+    guest_base = ROOT_STAGING_ROOT / name
+    for component in (ROOT_STAGING_ROOT, guest_base):
+        try:
+            os.mkdir(component, 0o755)
+            os.chmod(component, 0o755)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise TartarusError(
+                f"cannot create the staging directory {component}: {exc}"
+            ) from exc
+    _assert_root_stage_chain(guest_base)
+    return guest_base
+
+
+def _prepare_staging_root(config: Config, name: str) -> Path:
+    """Create this guest's staging base for the current privilege level."""
+    if privilege.effective_root():
+        return _prepare_root_staging(name)
+    root = staging_root(config, name)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _assert_stage_trusted(config: Config, name: str, stage: Path) -> None:
+    """Refuse a stage that is not a plain, root-owned directory root may bind onto.
+
+    The tree around the staging root belongs to the invoking user, so between
+    :func:`_allocate_stage` and the bind they can try to swap the stage for a
+    symlink, a file or a directory of their own; binding onto that would attach
+    their source to a path root never chose. Only a real directory (not a
+    symlink, hence ``lstat``), owned by uid 0 and not group- or world-writable,
+    is accepted; :func:`_expected_stage` additionally keeps the final path a
+    strict, symlink-free descendant of this guest's staging root, and a real
+    root run re-walks every component of the ``/run`` tree with
+    :func:`_assert_root_stage_chain`.
+    """
+    try:
+        info = os.lstat(stage)
+    except OSError as exc:
+        raise TartarusError(
+            f"cannot inspect the staging directory {stage}: {exc}"
+        ) from exc
+
+    if not stat.S_ISDIR(info.st_mode):
+        raise TartarusError(
+            f"refusing to bind onto {stage}: it is not a directory "
+            "(a symlink or a file cannot be trusted as a staging path)"
+        )
+    if info.st_uid != 0:
+        raise TartarusError(
+            f"refusing to bind onto {stage}: it is owned by uid {info.st_uid}, "
+            "not by root"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        raise TartarusError(
+            f"refusing to bind onto {stage}: it is group- or world-writable "
+            f"(mode {mode:04o})"
+        )
+    if not _expected_stage(config, name, stage):
+        raise TartarusError(
+            f"refusing to bind onto {stage}: it is not a plain directory "
+            f"inside {staging_root(config, name)}"
+        )
+    if privilege.effective_root():
+        _assert_root_stage_chain(stage)
+
+
 def _mount_vm(
     config: Config, name: str, source: Path, target: str, mode: str
 ) -> dict:
-    """Stage a host directory and mount it in a running VM."""
+    """Stage a host directory and mount it in a running VM.
+
+    Reached only through the root-gated ``action_mount``; the gate is asserted
+    again here because this function creates the staging directory and runs the
+    host ``mount --bind``. A real root run stages inside the root-owned
+    ``/run/tartarus-mounts`` tmpfs, where no component is user-writable, so the
+    invoking user can neither replace the stage with a symlink nor rename it
+    between the check and the bind; :func:`_assert_stage_trusted` re-walks that
+    whole chain immediately before the bind. The per-user state directory only
+    receives the state file.
+    """
+    privilege.assert_root("mounting a host directory into a VM")
     if system.is_darwin():
         raise TartarusError(
             "runtime mounts for MicroVMs are not supported on macOS/vfkit "
@@ -476,37 +791,30 @@ def _mount_vm(
             + f"; rebuild and restart it once: tartarus restart {name} -u"
         )
 
-    root = staging_root(config, name)
-    root.mkdir(parents=True, exist_ok=True)
+    root = _prepare_staging_root(config, name)
 
-    identifier = ""
-    stage: Path | None = None
-    for _ in range(10):
-        identifier = secrets.token_hex(4)
-        candidate = root / identifier
-        try:
-            candidate.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
-            continue
-        stage = candidate
-        break
-    if stage is None:
-        raise TartarusError(
-            f"could not allocate a unique staging directory under {root}"
-        )
+    identifier, stage = _allocate_stage(root)
+    _assert_stage_trusted(config, name, stage)
 
     def _fail(result, what: str) -> None:
         detail = (result.stderr or result.stdout or "").strip()
         _release_stage(stage)
         raise TartarusError(what + (f": {detail}" if detail else ""))
 
-    bind = process.run_sudo_capture(["mount", "--bind", str(source), str(stage)])
+    bind = process.run_root_capture(
+        [process.host_bin("mount"), "--bind", str(source), str(stage)]
+    )
     if bind.returncode != 0:
         _fail(bind, f"failed to stage {source} on {stage}")
 
     if mode in ("ro", "overlay"):
-        remount = process.run_sudo_capture(
-            ["mount", "-o", "remount,ro,bind", str(stage)]
+        remount = process.run_root_capture(
+            [
+                process.host_bin("mount"),
+                "-o",
+                "remount,ro,bind",
+                str(stage),
+            ]
         )
         if remount.returncode != 0:
             _fail(remount, f"failed to make {stage} read-only")
@@ -529,18 +837,19 @@ def _mount_vm(
 
 def _unmount_vm(config: Config, name: str, record: dict) -> None:
     """Ask the VM to unmount and release the host staging bind."""
+    target = validated_record_target(record)
     if ssh.is_running(config, name):
         try:
             result = ssh.run_remote(
-                config, name, [MOUNT_HELPER, "umount", record["target"]]
+                config, name, [MOUNT_HELPER, "umount", target]
             )
         except TartarusError as exc:
-            warn(f"could not ask '{name}' to unmount '{record['target']}': {exc}")
+            warn(f"could not ask '{name}' to unmount '{target}': {exc}")
         else:
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "").strip()
                 warn(
-                    f"could not ask '{name}' to unmount '{record['target']}'"
+                    f"could not ask '{name}' to unmount '{target}'"
                     + (f": {detail}" if detail else "")
                 )
 
@@ -589,17 +898,26 @@ def container_leader(name: str) -> int:
 
     ``machinectl`` reports the leader directly. When it is unavailable (or
     returns nothing useful), ``systemctl`` reports the nspawn *monitor* PID
-    instead; the container init is the monitor's first child.
+    instead; the container init is the monitor's first child. Both binaries are
+    resolved through :func:`tartarus.process.host_bin`, so the caller's ``PATH``
+    never decides which of them runs.
     """
     try:
-        result = subprocess.run(
-            ["machinectl", "show", name, "-p", "Leader", "--value"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        result = None
+        machinectl = process.host_bin("machinectl")
+    except TartarusError:
+        # The fallback below is exactly what a host without machinectl needs.
+        machinectl = None
+    result = None
+    if machinectl is not None:
+        try:
+            result = subprocess.run(
+                [machinectl, "show", name, "-p", "Leader", "--value"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            result = None
 
     if result is not None and result.returncode == 0:
         try:
@@ -612,7 +930,7 @@ def container_leader(name: str) -> int:
     try:
         result = subprocess.run(
             [
-                "systemctl",
+                process.host_bin("systemctl"),
                 "show",
                 "-p",
                 "MainPID",
@@ -698,9 +1016,21 @@ def _namespace_run(
     *,
     preserve_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess:
-    """Run ``argv`` in the container's mount and user namespaces as root."""
+    """Run ``argv`` in the container's mount and user namespaces as root.
+
+    The root-only runner starts ``nsenter`` directly in this (already root)
+    process, so there is no ``sudo`` in between and no ``--preserve-fds``
+    prefix: ``pass_fds`` inherits the caller's descriptor numbers unchanged, and
+    a ``/proc/self/fd/<n>`` argument still resolves inside the namespace. The
+    ``nsenter`` binary itself is resolved through
+    :func:`tartarus.process.host_bin`, because this runs as root and the
+    caller's ``PATH`` must not pick it. ``argv`` is a different matter: it is
+    executed *inside* the container's mount namespace, so it is resolved there
+    by that namespace's own ``/run/current-system/sw/bin`` and is deliberately
+    left as a bare name (``mount``, ``umount``, ``chown``, ``mkdir``, ...).
+    """
     cmd = [
-        "nsenter",
+        process.host_bin("nsenter"),
         "-t",
         str(leader),
         "-m",
@@ -714,11 +1044,7 @@ def _namespace_run(
         "--",
         *argv,
     ]
-    if preserve_fds:
-        # sudo --preserve-fds=N keeps fds 3..3+N-1; 0-2 are always preserved.
-        count = max(preserve_fds) - 2
-        cmd = [f"--preserve-fds={count}", *cmd]
-    return process.run_sudo_capture(cmd, pass_fds=preserve_fds)
+    return process.run_root_capture(cmd, pass_fds=preserve_fds)
 
 
 def _container_release_stage(leader: int, stage_inner: str) -> None:
@@ -785,6 +1111,9 @@ def _mount_container(
             f"tartarus --container start {name}"
         )
 
+    # Reached only from the root-gated ``action_mount``; assert again before the
+    # first ``nsenter`` so a future direct caller fails closed.
+    privilege.assert_root("mounting a host directory into a container")
     leader = container_leader(name)
     identifier = secrets.token_hex(4)
     stage_inner = f"{GUEST_STAGING}/{identifier}"
@@ -928,12 +1257,17 @@ def _mount_container(
 
 
 def _unmount_container(config: Config, name: str, record: dict) -> None:
-    """Unmount a container's runtime bind inside its namespace."""
+    """Unmount a container's runtime bind inside its namespace.
+
+    The target is revalidated from the state record before it reaches ``umount``
+    inside the namespace: the record is user-writable, so a tampered target
+    raises instead of unmounting something root did not mount.
+    """
+    target = validated_record_target(record)
     if not ctn.is_running(name):
         return
 
     leader = container_leader(name)
-    target = record["target"]
 
     result = _namespace_run(leader, ["umount", target])
     if result.returncode != 0:

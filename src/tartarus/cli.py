@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Sequence
 
-from . import ca, ctn, listing, mounts, vm
+from . import ca, ctn, listing, mounts, privilege, vm
 from .config import Config, load_config
 from .ctn import CTN_CONF_DIR
 from .errors import TartarusError
@@ -68,7 +68,10 @@ def add_command_parser(sub: argparse._SubParsersAction) -> None:
         default=[],
         type=vm.mount_type,
         metavar="HOST_PATH:GUEST_PATH",
-        help="ad-hoc host share chosen at launch time (repeatable; MicroVMs only)",
+        help=(
+            "mount a host path into the guest (<src>:<dst>[:ro], repeatable); "
+            "spawning a container from a template inherits the template's shares and certificates"
+        ),
     )
     p.add_argument(
         "-u",
@@ -86,7 +89,10 @@ def add_command_parser(sub: argparse._SubParsersAction) -> None:
         default=[],
         type=vm.mount_type,
         metavar="HOST_PATH:GUEST_PATH",
-        help="ad-hoc host share chosen at launch time (repeatable; MicroVMs only)",
+        help=(
+            "mount a host path into the guest (<src>:<dst>[:ro], repeatable); "
+            "spawning a container from a template inherits the template's shares and certificates"
+        ),
     )
     p.add_argument(
         "-u",
@@ -105,7 +111,10 @@ def add_command_parser(sub: argparse._SubParsersAction) -> None:
         default=[],
         type=vm.mount_type,
         metavar="HOST_PATH:GUEST_PATH",
-        help="ad-hoc host share chosen at launch time (repeatable; MicroVMs only)",
+        help=(
+            "mount a host path into the guest (<src>:<dst>[:ro], repeatable); "
+            "spawning a container from a template inherits the template's shares and certificates"
+        ),
     )
     p.add_argument(
         "-u",
@@ -117,10 +126,38 @@ def add_command_parser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("stop", help="gracefully shut a running guest down")
     p.add_argument("name", help="instance name")
     p.add_argument(
-        "--purge",
+        "--destroy",
+        dest="destroy",
         action="store_true",
-        help="also wipe the instance's state (MicroVM: state dir incl. writable nix-store overlay; "
-        "container: destroy its nixos-container registration)",
+        help="stop, then delete the instance's runtime state (same as `tartarus destroy <guest>`)",
+    )
+    p.add_argument(
+        "--purge",
+        dest="purge",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="show the shutdown command's raw output instead of just the final status line",
+    )
+
+    p = sub.add_parser(
+        "destroy",
+        help="stop a guest and delete its runtime state (a declarative guest stays declared)",
+        description=(
+            "Stop the guest, then delete its runtime state. A declarative guest "
+            "(one declared in the NixOS configuration) stays declared: only its "
+            "runtime state is deleted and the next start recreates it."
+        ),
+    )
+    p.add_argument("name", help="instance name")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="delete the state even when it still has live mounts or the guest is still running",
     )
     p.add_argument(
         "-d",
@@ -304,6 +341,12 @@ def resolve_kind(config: Config, args: argparse.Namespace) -> None:
         return
     name = getattr(args, "template", None) or getattr(args, "name", None)
     guest = config.find_guest(name) if name else None
+    if guest is None and name and getattr(args, "template", None) is None:
+        # A spawned instance has no configuration entry: its kind is recorded in
+        # the registry (`spawn` writes it), so resolve it there instead of
+        # defaulting to the MicroVM path.
+        args.container = ctn.instance_kind(config, name) == "container"
+        return
     args.container = bool(guest is not None and guest.kind == "container")
 
 
@@ -314,9 +357,18 @@ def guard_guest(config: Config, args: argparse.Namespace) -> None:
     ``spawn``, ``template``) is validated before any nix build/lookup, state-dir
     creation or SSH. All-guests commands (``list``, nameless ``status``) carry no
     name and are governed by :meth:`Config.require_guest` only when they do.
+
+    A name the registry knows as an instance is exempt: such a guest was never
+    declared in ``config.toml``, so ``require_guest`` would tell the user to
+    enable a guest that ``spawn`` created on purpose.
     """
     name = getattr(args, "template", None) or getattr(args, "name", None)
     if name:
+        # The registry is authoritative for an instance: it was never declared in
+        # the user's configuration, so `require_guest` would refuse a name that
+        # `spawn` (or a failed `spawn`) legitimately left behind.
+        if getattr(args, "template", None) is None and ctn.instance_record(config, name) is not None:
+            return
         config.require_guest(name, "container" if args.container else "vm")
 
 
@@ -351,10 +403,22 @@ def _list_kind(args: argparse.Namespace) -> str | None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     try:
+        # Retarget HOME/USER/LOGNAME before anything resolves a path, so a
+        # sudoed invocation reads the invoking user's config, state and hooks
+        # rather than root's. This is the only call site: later code relies on
+        # the environment already being adopted.
+        privilege.adopt_environment()
         # Resolve without CLI flags first so --help can show the real paths.
         parser = build_parser(load_config())
         args = parser.parse_args(argv)
         normalize_command(args)
+
+        # `stop --purge` conflated shutdown with destruction and could not work
+        # on a declarative container, so it was replaced by `destroy`. Refuse it
+        # here, before any config/flake work: a silent no-op would leave the
+        # user believing the guest's state was wiped.
+        if getattr(args, "purge", False):
+            raise TartarusError("--purge was removed: use `tartarus destroy <guest>`")
 
         config = load_config(_overrides(args))
 
@@ -420,3 +484,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             vm.dispatch(config, args)
     except TartarusError as exc:
         die(str(exc))
+
+
+if __name__ == "__main__":
+    # `python -m tartarus.cli` (the packaged entry point is `tartarus`, whose
+    # target is this same `main`).
+    main()

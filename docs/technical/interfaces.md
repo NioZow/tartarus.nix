@@ -126,7 +126,7 @@ tartarus list [-c|--container] [-t|--tree] [--vm] [--json]   # alias: ls
 tartarus status [name]
 tartarus start <name> [-u|--upgrade] [--mount HOST:GUEST]
 tartarus build <name> [-u|--upgrade] [--mount HOST:GUEST]
-tartarus spawn <template> [--name N] [-u|--upgrade]
+tartarus spawn <template> [--name N] [-u|--upgrade] [--mount HOST:GUEST[:ro]]
 tartarus stop <name> [--purge] [-d|--debug]
 tartarus restart <name> [-u|--upgrade] [-d|--debug]
 tartarus mount <guest> HOST:GUEST [-r|--read-only|--overlay] [--no-idmap]
@@ -282,10 +282,10 @@ Guarantees:
 | `vm.action_spawn` | `create.before` → `action_start` (its `start` pair) → `create.after`. |
 | `vm.action_stop` | `stop.before`/`stop.after` only when it was running; `remove.before` → purge → `remove.after` under `--purge`, running or not. |
 | `vm.action_restart` | None directly: composes `action_stop` then `action_start`. |
-| `ctn.action_start` | Nested container: `start.before`/`start.after` around the unit start, after the already-running guard. Ad-hoc instance (`name != base`, not registered): `create.before` → `start.before` → `nixos-container create --auto-start` → `start.after` → `create.after`. Otherwise `start.before` → `systemctl start container@<name>` → `start.after`. |
+| `ctn.action_start` | Nested container: `start.before`/`start.after` around the unit start, after the already-running guard. Ad-hoc instance (`name != base`, not registered): `create.before` → `start.before` → `nixos-container create`, the template's conf inherited into the instance's and its CA material issued → `nixos-container start` verified by `wait_for_unit` → `start.after` → `create.after` (a start that never comes up rolls back). Otherwise `start.before` → `systemctl start container@<name>` → `start.after`. |
 | `ctn.action_spawn` | Same create+start order as the ad-hoc path above, around `_create_adhoc`. |
 | `ctn.action_build` | `build.before` → build → `build.after`; a **nested** container brackets the delegated `vm.action_build` on its container-host VM (which fires that VM's own `build` pair). |
-| `ctn.action_stop` | `stop.before`/`stop.after` only when it was running; `remove.before` → `nixos-container destroy` → `remove.after` under `--purge`. |
+| `ctn.action_stop` | `stop.before`/`stop.after` only when it was running; `remove.before` → `nixos-container destroy` → `remove.after` under `--purge`, then the instance's per-container profile, runtime SSH fragment and registry entry. |
 | `ctn.action_restart` | None directly: composes `action_stop` then `action_start` (nested containers too). |
 
 `create_adhoc`/`_create_adhoc` fire no hooks; every caller brackets them.

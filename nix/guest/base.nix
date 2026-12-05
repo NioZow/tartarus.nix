@@ -15,12 +15,16 @@
 }: let
   inherit
     (lib)
+    dirOf
+    filter
+    hasPrefix
     mkDefault
     mkIf
     mkMerge
     optional
     optionals
     optionalAttrs
+    unique
     ;
   g = tartarusGuest;
 
@@ -29,6 +33,23 @@
   # not exist: the entry would be dropped or leave the directory `root:root`,
   # and the unprivileged user could no longer traverse it.
   loginGroup = "users";
+
+  # A container guest mounts every share as an nspawn bind mount, and nspawn
+  # creates a missing bind-mount parent *as root* before the container's init
+  # exists -- `/home/user/.config` therefore arrives `root:root` when a share
+  # mounts at e.g. `/home/user/.config/nvim`. Home-manager activation runs as
+  # the login user, so it cannot mkdir `~/.config/nix` inside it; the bare
+  # `home.file.".config/nix/nix.conf"` link in nixcfg's `modules/home.nix` then
+  # fails with ENOENT and aborts the whole activation, before `~/.zshrc` is
+  # linked. Re-own those parents at boot: tmpfiles `d` fixes the ownership of a
+  # directory nspawn already created, and runs after nspawn's mounts but before
+  # `home-manager-user.service`. The home root itself is left to the
+  # `createHome` tmpfiles rule nixpkgs emits for it. A VM reaches the same
+  # problem through systemd's mount-unit parents and fixes it in
+  # `shares.nix`/`overlay-shares.nix`, so only containers need this here.
+  containerHomeParents =
+    unique (filter (d: d != g.user.home && hasPrefix "${g.user.home}/" d)
+      (map (s: dirOf s.mountPoint) (g.shares or [])));
 
   # This Mac's Nix store volume is case-insensitive APFS. ncurses' terminfo
   # tree has directories that differ only by case (a top-level "X" bucket and a
@@ -53,7 +74,52 @@
   # single key keeps `tartarus ssh`, the consumer's ssh_config and the guest's
   # baked-in authorized_keys in sync no matter how the guest is reached (direct,
   # VSOCK, or ProxyJump through a container-host VM).
+  #
+  # `hostHome` is the *declared* host home (nixcfg's `lib/tartarus.nix` derives
+  # it from the hosting host's `options.nix`) -- never `$HOME` -- because the
+  # path decides whether a login is possible at all.
   pubKeyFile = "${g.hostHome}/.ssh/tartarus.pub";
+
+  # Whether this evaluation may look at the filesystem at all.  Flake evaluation
+  # is pure unless `--impure`: `builtins.getEnv` returns "" for every variable,
+  # `builtins.pathExists` answers `false` for a file that does exist (what is
+  # missing is the permission to look, not the file) and `builtins.readFile`
+  # raises a restriction error that `builtins.tryEval` cannot catch.  So the two
+  # cases must be told apart before reading anything.  `currentSystem` is
+  # *absent* -- not empty -- under pure evaluation, hence `?`; the same probe
+  # selects the pure host set in nixcfg's `lib/tartarus.nix`.
+  machineKnown = builtins ? currentSystem;
+
+  # `null` when no key can be produced, which the assertion below turns into a
+  # build failure: a guest whose `authorized_keys` is empty accepts no login at
+  # all, so it must never be built silently.  That is exactly what
+  # `nixos-container create --flake <ref>` used to do -- `nixos-container`
+  # evaluates the flake without `--impure`, `pathExists` was false for the key
+  # sitting in the host user's home, and the guest came out with an empty list.
+  pubKey =
+    if machineKnown && builtins.pathExists pubKeyFile
+    then builtins.readFile pubKeyFile
+    else null;
+
+  guestAuthorizedKeys = optionals (pubKey != null) [pubKey];
+
+  # The *reason* for the failure, resolved here so the assertion names the
+  # actual cause instead of listing every possibility.
+  missingPubKeyReason =
+    if !machineKnown
+    then ''
+      This evaluation is pure, so no path outside the Nix store may be read --
+      and ${pubKeyFile} lives in the host user's home. Flake evaluation is pure
+      unless it is made impure, so build the guest with --impure
+      (`nixos-container create <name> --flake <ref> --impure`, which is what the
+      tartarus CLI has to pass for the same reason it passes HOME), or move the
+      key into the flake source.
+    ''
+    else ''
+      ${pubKeyFile} does not exist. Create the shared client key first
+      (`tartarus ca`, or `ssh-keygen -t ed25519 -f ~/.ssh/tartarus`) -- every
+      guest authenticates with it.
+    '';
 
   # The host key reaches both VMs (over a virtiofs share) and nspawn
   # containers (bind-mounted at /etc/tartarus/ssh) owned by the host user, not
@@ -77,6 +143,66 @@
     if g.isVm
     then "/run/tartarus/ssh_host_ed25519_key"
     else "/etc/tartarus/ssh/ssh_host_ed25519_key";
+
+  # The guest prompt configuration, in TOML, written once. It cannot be a
+  # `readFile` of the host dotfile the `dev` guest uses
+  # (nixcfg:modules/virtualisation/tartarus/guests/dev.nix reads
+  # `dotfiles/.config/starship.toml`): this flake is fetched from its own
+  # repository, so a path outside it is not in the flake source. `dev`
+  # therefore keeps its own `home.file` definition, which wins over the
+  # `mkDefault` installed by nix/guest/home.nix.
+  #
+  # TOML rather than a Nix attrset because it is consumed in both directions:
+  # `builtins.fromTOML` feeds programs.starship.settings (the STARSHIP_CONFIG
+  # fallback) and the raw text becomes `~/.config/starship.toml`. One text,
+  # two consumers, no serialiser and no import-from-derivation.
+  starshipToml = ''
+    # Managed by tartarus (nix/guest/base.nix). The same text is the
+    # STARSHIP_CONFIG fallback and the guest user's ~/.config/starship.toml.
+    add_newline = false
+    format = "$username$hostname$directory$container$nix_shell$python$git_branch\n$character"
+
+    [username]
+    style_user = "white"
+    style_root = "bold red"
+    format = "[$user]($style)"
+
+    [hostname]
+    ssh_only = true
+    format = "[@$hostname](bold white)"
+
+    [directory]
+    style = "bold white"
+    format = "[:](dimmed)[$path]($style) "
+    truncate_to_repo = false
+    read_only = " ro"
+
+    [container]
+    disabled = false
+    style = "blue"
+    format = "\\([$symbol container]($style)\\) "
+
+    [nix_shell]
+    disabled = false
+    style = "blue"
+    format = "\\([$symbol $name]($style)\\) "
+
+    [python]
+    style = "yellow bold"
+    format = "\\([$symbol $virtualenv]($style)\\) "
+    detect_folders = [".venv"]
+    detect_files = []
+    detect_extensions = []
+
+    [git_branch]
+    style = "green"
+    format = "\\([$symbol $branch]($style)\\)"
+
+    [character]
+    success_symbol = "[\\$](bold white)"
+    error_symbol = "[\\$](bold red)"
+    vicmd_symbol = "[\\$](bold cyan)"
+  '';
 in {
   imports =
     [
@@ -138,6 +264,83 @@ in {
         gc.automatic = lib.mkForce false;
       };
 
+      # Interactive shell for the guest login user. Nothing is mounted into the
+      # guest's home, so without this a guest whose `systemConfig` pins
+      # `users.users.user.shell = pkgs.zsh` starts zsh with no init file at all.
+      # zsh's newuser module (Src/Modules/newuser.c, boot_) only tests
+      # $ZDOTDIR/{.zshenv,.zprofile,.zshrc,.zlogin} -- /etc/*rc does NOT count
+      # -- so it drops the user into `zsh-newuser-install` with the builtin
+      # prompt and no starship. Everything below is system-wide, so `sudo zsh`,
+      # root and any account guest content adds get the same shell; the
+      # `~/.zshrc` that satisfies the newuser check is home.nix's managed file.
+      programs.zsh = {
+        enable = true;
+        enableCompletion = true;
+        # Both are shipped as shell source text by nixpkgs (zsh-syntax-
+        # highlighting, zsh-autosuggestions, both in the guest package set);
+        # neither adds a runtime dependency to the guest image.
+        syntaxHighlighting.enable = true;
+        autosuggestions.enable = true;
+        # Applied by /etc/zshrc, which the module generates with HISTFILE/
+        # SAVEHIST/HISTSIZE set, so history lands in one shared file.
+        setOptions = [
+          "HIST_IGNORE_ALL_DUPS"
+          "HIST_REDUCE_BLANKS"
+          "SHARE_HISTORY"
+        ];
+        # Login shells get the same environment.d bridge home.nix installs for
+        # interactive bash, so an ssh login behaves the same whichever shell the
+        # account uses. zsh errors on a non-matching glob, hence the `(N)`
+        # null_glob qualifier.
+        loginShellInit = ''
+          for conf in /etc/environment.d/*.conf(N) $HOME/.config/environment.d/*.conf(N); do
+            if [ -r "$conf" ]; then
+              set -a
+              source "$conf"
+              set +a
+            fi
+          done
+        '';
+        interactiveShellInit = ''
+          # Complete the word under the cursor rather than only at its end, and
+          # show a selectable menu instead of a bare list on the second TAB.
+          setopt COMPLETE_IN_WORD
+          zstyle ':completion:*' menu select
+        '';
+      };
+
+      # starship is the guest prompt for every shell: the module installs the
+      # package (`environment.systemPackages`) and fills programs.zsh.promptInit
+      # -- interactiveOnly defaults to true -- with
+      # `eval "$(starship init zsh)"`, guarded by `TERM != dumb`. No hand-rolled
+      # prompt, and no host-side dotfile is involved.
+      #
+      # `settings` MUST stay non-empty. nixpkgs' starship module always
+      # materialises `settings` into a store `starship.toml` and, in
+      # promptInit, exports STARSHIP_CONFIG at it whenever the user has no
+      # `~/.config/starship.toml` (nixos/modules/programs/starship.nix: the
+      # `if [[ ! -f "${STARSHIP_CONFIG:-$HOME/.config/starship.toml}" ]]`
+      # guard around `export STARSHIP_CONFIG=${settingsFile}`). With the
+      # default `settings = {}` that store file is 0 bytes, so every guest
+      # without a user config -- `dns`, whose userConfig is only rex-base.nix,
+      # is the case that exposed it -- silently ran starship's built-in
+      # defaults while looking configured.
+      #
+      # `starshipToml` below is the single source of the guest prompt: the
+      # fallback is parsed from it, and nix/guest/home.nix installs the same
+      # bytes as the login user's `~/.config/starship.toml`. Both
+      # `programs.starship.settings` and that file are `mkDefault`, so a guest
+      # may still replace either.
+      programs.starship = {
+        enable = true;
+        settings = mkDefault (builtins.fromTOML starshipToml);
+      };
+
+      # Eval-time carrier, not a runtime path: home.nix reads
+      # `config.environment.etc."tartarus/starship.toml".text` so the fallback
+      # and the user file share one text. Nothing in the guest reads /etc here.
+      environment.etc."tartarus/starship.toml".text = starshipToml;
+
       # Pin the guest's primary GID to the invoking host user's on Linux. A
       # rootless virtiofsd calls setegid() with the guest's primary GID on
       # every create/mkdir/mknod; unless that GID is already one it can assume,
@@ -157,35 +360,38 @@ in {
           description = "${g.name} user";
           home = g.user.home;
           linger = true;
-          # macOS guests are forced into a system user (host uid 501 < 1000),
-          # whose NixOS-default shell is `pkgs.shadow` -> nologin. Pin an
-          # interactive shell so `ssh <guest>` works on Darwin too. Low
-          # priority so guest content (systemConfig) can pick e.g. zsh. Only
-          # needed for system users: nixpkgs already sets
-          # `users.defaultUserShell` for normal users, and defining it here
+          # A guest pinned below 1000 (macOS's host uid 501, and any guest that
+          # matches it) is a system user, whose NixOS-default shell is
+          # `pkgs.shadow` -> nologin. Pin an interactive shell so
+          # `ssh <guest>` works. Low priority so guest content (systemConfig)
+          # can pick e.g. zsh. Only needed for system users: nixpkgs already
+          # sets `users.defaultUserShell` for normal users, and defining it here
           # again produces a duplicate `mkDefault` (which trips `nix flake
-          # check`, where TARTARUS_HOST_UID is unset so `lowHostUid` is false).
-          # A nested container runs as a system user too (it matches the host
-          # uid for virtiofs-share ownership; see below), so it needs the pin.
-          shell = mkIf (g.isVm || (g.inHostVm or false)) (mkIf g.lowHostUid (mkDefault pkgs.bashInteractive));
+          # check`, where no host uid is resolvable so `lowHostUid` is false).
+          shell = mkIf g.lowHostUid (mkDefault pkgs.bashInteractive);
           extraGroups = ["wheel"];
-          openssh.authorizedKeys.keys =
-            optionals (builtins.pathExists pubKeyFile) [(builtins.readFile pubKeyFile)];
+          openssh.authorizedKeys.keys = guestAuthorizedKeys;
         }
         // (
-          if g.isVm || (g.inHostVm or false)
-          then {
+          if g.hostUid == null
+          then {isNormalUser = true;}
+          else {
             # See build.nix's hostUid comment: virtiofs has no host-side
-            # ownership remapping, so the guest uid must match the invoking
-            # host uid. NixOS forbids isNormalUser uid < 1000, hence the
-            # isSystemUser escape hatch (macOS's first-user uid 501). A nested
-            # container matches the host uid too, so files virtiofs hands to the
-            # container-host VM are owned by the same uid after the bind mount.
+            # ownership remapping, so a VM's uid must match the invoking host
+            # uid, and a nested container matches the uid of the files virtiofs
+            # hands its container-host VM. A plain container has the same
+            # requirement from the other side: its shares are nspawn bind
+            # mounts, whose `:idmap` form reinterprets on-disk ownership through
+            # the container's uid map and never translates a host uid, so at
+            # NixOS's default 1000 the guest owns none of the bind-mounted home
+            # (git refuses the repo, direnv/chmod/rm fail). Every guest kind
+            # therefore takes the host uid. NixOS forbids isNormalUser uid
+            # < 1000, hence the isSystemUser escape hatch (macOS's first-user
+            # uid 501).
             isNormalUser = !g.lowHostUid;
             isSystemUser = g.lowHostUid;
-            uid = mkIf (g.hostUid != null) g.hostUid;
+            uid = g.hostUid;
           }
-          else {isNormalUser = true;}
         );
 
       services.openssh = {
@@ -245,6 +451,10 @@ in {
       # group above is not declared: tmpfiles would then drop or mis-own the
       # runtime directory and the unprivileged user could not reach the
       # forwarded socket.
+      #
+      # The second assertion rejects a guest nobody can log into. It reads the
+      # *effective* key list, so keys contributed by guest content
+      # (`systemConfig`) count too; only a genuinely empty list fails.
       assertions =
         optional ((g.services.sudoAuthProxy or false) || (g.services.sshAgentProxy or false)) {
           assertion = builtins.hasAttr loginGroup config.users.groups;
@@ -253,6 +463,15 @@ in {
             a declared group (users.groups). /run/sudo-auth-proxy and
             /run/ssh-agent-proxy are owned by that group and every SSH
             RemoteForward needs systemd-tmpfiles to resolve it.
+          '';
+        }
+        ++ optional (config.users.users.${g.user.name}.openssh.authorizedKeys.keys == []) {
+          assertion = false;
+          message = ''
+            tartarus guest '${g.name}': user '${g.user.name}' would have no SSH
+            authorized key, so every login to this guest is refused
+            ("Permission denied (publickey)"). Refusing to build it.
+            ${missingPubKeyReason}
           '';
         };
 
@@ -282,12 +501,16 @@ in {
     }
 
     # Containers do not mount shares; the host bind-mounts /etc/tartarus/ssh
-    # and /etc/tartarus/x509 directly, so pre-create their mount points.
+    # and /etc/tartarus/x509 directly, so pre-create their mount points. The
+    # home-tree bind parents go to the guest user so home-manager activation
+    # can still create the directories it links into (`containerHomeParents`).
     (mkIf (!g.isVm) {
-      systemd.tmpfiles.rules = [
-        "d /etc/tartarus/ssh 0755 root root -"
-        "d /etc/tartarus/x509 0755 root root -"
-      ];
+      systemd.tmpfiles.rules =
+        (map (d: "d ${d} 0755 ${g.user.name} ${loginGroup} -") containerHomeParents)
+        ++ [
+          "d /etc/tartarus/ssh 0755 root root -"
+          "d /etc/tartarus/x509 0755 root root -"
+        ];
     })
   ];
 }

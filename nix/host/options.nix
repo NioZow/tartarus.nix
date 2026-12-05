@@ -107,9 +107,9 @@ in {
     description = ''
       Give every `kind = "container"` guest on this host its own user namespace
       (`systemd-nspawn --private-users`), unless the guest overrides it. The
-      container still starts as host root -- networking, bridges and nftables
-      are unchanged -- but its internal UIDs/GIDs no longer map 1:1 to the
-      host's.
+      container's internal UIDs/GIDs are then shifted into a disjoint host
+      range, so the container's root maps to a high (non-zero) host UID;
+      networking, bridges and nftables are unchanged.
 
       `"no"` (default) disables it. `"identity"` maps UIDs 1:1 and only
       provides process-capability isolation. `"pick"` lets nspawn choose a
@@ -169,6 +169,29 @@ in {
       Example: a `start.after` entry whose `command` is a `rex-tunnel up
       {name}` invocation, with `timeout = 20` and `retries = 15` so it can
       wait for the just-booted guest's sshd.
+    '';
+  };
+
+  # Per-guest persistent data. The Python side (`ctn.data_root`) is the
+  # authoritative resolver and computes `<stateRoot>/instances`, so this default
+  # matches it exactly; a host that overrides it must keep the two equal, or the
+  # declarative bind below would point at a directory the CLI never creates or
+  # wipes. It is deliberately not `$XDG_DATA_HOME`: the CLI derives every state
+  # path (including this one) from `tartarus.stateRoot`.
+  options.tartarus.dataRoot = mkOption {
+    type = types.str;
+    default = "${config.tartarus.stateRoot}/instances";
+    description = ''
+      Per-guest persistent data: `<dataRoot>/<name>`, owned by the invoking
+      user, mode `0755`, created on the guest's first start, mounted inside the
+      guest at `/var/lib/tartarus/persist`. It survives stop/start and reboot
+      and is wiped by `tartarus destroy`.
+
+      Must equal the CLI's own path, `<stateRoot>/instances` -- the Python
+      value is authoritative. The default already matches it, and the CLI never
+      reads this option, so overriding it alone would diverge from the
+      directory the CLI creates and wipes. It follows `tartarus.stateRoot`
+      because that is where the CLI derives it from.
     '';
   };
 
@@ -245,6 +268,71 @@ in {
 
             Containers only (VMs cannot use it).
           '';
+        };
+
+        # systemd-nspawn passthroughs for a `kind = "container"` guest. Each maps
+        # one-to-one onto the nixpkgs `containers.<name>` option of the same
+        # name; `containers.nix` (native) and `guest/container-host.nix`
+        # (nested) forward them when the container is declared. Ignored for VMs.
+        container = mkOption {
+          type = types.submodule {
+            options = {
+              allowedDevices = mkOption {
+                type = types.listOf (types.submodule {
+                  options = {
+                    node = mkOption {
+                      type = types.str;
+                      description = "Device node path, e.g. `/dev/fuse`.";
+                    };
+                    modifier = mkOption {
+                      type = types.str;
+                      default = "rwm";
+                      description = "Permission modifier applied to the node (`r`, `w`, `m`).";
+                    };
+                  };
+                });
+                default = [];
+                description = ''
+                  Device nodes the container may access
+                  (`containers.<name>.allowedDevices`), e.g. `/dev/fuse` for
+                  fuse-overlayfs (rootless podman storage).
+                '';
+              };
+
+              additionalCapabilities = mkOption {
+                type = types.listOf types.str;
+                default = [];
+                description = ''
+                  Extra capabilities granted to the container's root
+                  (`containers.<name>.additionalCapabilities`), e.g. `CAP_NET_ADMIN`.
+                '';
+              };
+
+              enableTun = mkOption {
+                type = types.bool;
+                default = false;
+                description = ''
+                  Grant the container `CAP_NET_ADMIN` and access to
+                  `/dev/net/tun` (`containers.<name>.enableTun`), which
+                  slirp4netns/pasta need for rootless podman networking.
+                '';
+              };
+
+              extraFlags = mkOption {
+                type = types.listOf types.str;
+                default = [];
+                description = ''
+                  Extra `systemd-nspawn` arguments, appended after the
+                  engine's own bind-mount flags (they never replace them).
+                  Trusted input: passed to nspawn verbatim, and it may not be
+                  used to override flags the engine derives (a guest that does
+                  fails evaluation).
+                '';
+              };
+            };
+          };
+          default = {};
+          description = "systemd-nspawn passthroughs for `kind = \"container\"` guests; ignored for VMs.";
         };
 
         graphical = mkEnableOption "graphical remote-display support for this guest";

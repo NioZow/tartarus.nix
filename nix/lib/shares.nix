@@ -60,6 +60,9 @@ in rec {
     base = "${userHome}/.local/state/tartarus/overlay-shares/${s.tag}";
   in {
     lower = overlayLowerDir s;
+    # The per-share directory itself; the guest also owns the directories
+    # between the home and it, so the caller needs this path explicitly.
+    inherit base;
     upper = "${base}/upper";
     work = "${base}/work";
   };

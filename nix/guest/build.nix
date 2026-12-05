@@ -17,7 +17,9 @@
 #   MICROVM_INSTANCE_SUFFIX   suffix for numbered `vm spawn` instances
 #   MICROVM_ID_OVERRIDE       forced id/CID for a numbered VM instance
 #   MICROVM_EXTRA_SHARES      JSON list of ad-hoc `vm start --mount` shares
-#   TARTARUS_HOST_UID         invoking host uid (virtiofs ownership)
+#   TARTARUS_HOST_UID         invoking host uid (overrides the host config's
+#                             `custom.users.uid`, which every guest kind now
+#                             uses for its login user)
 #   TARTARUS_MOUNT_ROOT       absolute staging root for this instance
 #
 # Container instances use CONTAINER_INSTANCE_SUFFIX / CONTAINER_ID_OVERRIDE.
@@ -47,11 +49,39 @@
   # standalone/ad-hoc path, so that behaviour is unchanged.
   hostHome = homeDir;
 
+  # The host user's uid, which every guest's login user must share. A VM needs
+  # it because virtiofs has no host-side ownership remapping (a guest writes as
+  # its own uid or not at all). A container needs it from the other side: its
+  # shares are nspawn bind mounts, and an `:idmap` bind reinterprets on-disk
+  # ownership through the container's uid map, which never translates a host
+  # uid -- at NixOS's default 1000 the guest owns none of the bind-mounted home
+  # ("not owned by current user" from git, EACCES from direnv/, chmod, rm).
+  #
+  # Two sources, in this order:
+  #
+  #  1. `TARTARUS_HOST_UID`, the runtime instance interface above. The CLI
+  #     exports the *actual* invoking uid, and on a Darwin host that is 501 --
+  #     not the uid nixcfg declares for its Linux user -- so it has to win, or a
+  #     macOS VM would be given a uid virtiofsd cannot write as.
+  #  2. The hosting configuration's declared `custom.users.uid` (nixcfg's
+  #     `modules/users.nix`, default 1001). That is plain module data of the
+  #     `config` handed to this file, so it is *pure*: a pure evaluation
+  #     (`nixos-container create --flake` passes no `--impure`, hence
+  #     `builtins.getEnv` answers "" for every variable) still resolves the uid
+  #     the host really uses instead of falling back to 1000. Read with `or`, so
+  #     a consumer or sample config without the option simply yields null.
+  declaredHostUid = let
+    declared = config.custom.users.uid or null;
+  in
+    if builtins.isInt declared
+    then declared
+    else null;
+
   hostUidRaw = builtins.getEnv "TARTARUS_HOST_UID";
   hostUid =
-    if hostUidRaw == ""
-    then null
-    else lib.toInt hostUidRaw;
+    if hostUidRaw != ""
+    then lib.toInt hostUidRaw
+    else declaredHostUid;
   hostGidRaw = builtins.getEnv "TARTARUS_HOST_GID";
   hostGid =
     if hostGidRaw == ""
@@ -209,6 +239,10 @@
         )
       else ids.mkCtnIP target.id;
 
+    # What the guest asked for, before the platform resolution below decides
+    # whether `vsock` is even reachable.
+    requestedSshTransport = (cfg.services or {}).sshAgentProxyTransport or "vsock";
+
     platform = platformLib.mk {
       inherit hostSystem kind id proxyHost inHostVm dnsResolver;
       disableVsock = (cfg.services or {}).disableVsock or false;
@@ -223,12 +257,20 @@
         clipboardBridge = false;
         sshAgentProxy = false;
         sudoAuthProxy = false;
-        # The per-guest sudo-auth-proxy / ssh-agent-proxy transport markers
-        # (audit A1). Normalized here so a hand-written sample config that
-        # predates the option still resolves; a fully evaluated
-        # `tartarus.guests.<name>.services` already carries the option default.
+        # The per-guest transport markers (audit A1). Normalized here so a
+        # hand-written sample config that predates the option still resolves; a
+        # fully evaluated `tartarus.guests.<name>.services` already carries the
+        # option default. The ssh marker is derived from the platform: `unix`
+        # and `tcp` are honoured when asked for, and the default is the
+        # transport this guest can actually reach, never `vsock` where there is
+        # no VSOCK device (containers, Darwin, `disableVsock`).
         sudoAuthProxyTransport = "vsock";
-        sshAgentProxyTransport = "vsock";
+        sshAgentProxyTransport =
+          if requestedSshTransport == "unix" || requestedSshTransport == "tcp"
+          then requestedSshTransport
+          else if platform.useVsock
+          then "vsock"
+          else "tcp";
         gpgAgentProxy = false;
         disableVsock = false;
       }

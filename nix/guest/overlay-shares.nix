@@ -22,6 +22,7 @@
   inherit
     (lib)
     concatMap
+    concatStringsSep
     dirOf
     filter
     hasPrefix
@@ -41,6 +42,17 @@
   prepareService = s: "tartarus-overlay-prepare-${s.tag}";
   pathsFor = s: sharePolicy.overlayPaths g.user.home s;
 
+  # The directories between the guest home and a share's `base`, oldest last.
+  # `base` is home-relative, so the walk stops as soon as the prefix stops
+  # matching and nothing outside the home can be produced.
+  ancestorDirs = home: base: let
+    walk = current: acc:
+      if hasPrefix "${home}/" current
+      then walk (dirOf current) ([current] ++ acc)
+      else acc;
+  in
+    walk base [];
+
   # Create the writable layer, and (when the mount point is under the guest
   # home) its parent user-owned so home-manager activation can still write
   # there. A single `install` invocation keeps the unit's ExecStart a plain
@@ -52,6 +64,20 @@
   in
     "${pkgs.coreutils}/bin/install -d -m 0755 -o ${g.user.name} -g users ${paths.upper} ${paths.work}"
     + lib.optionalString underHome " ${dirOf s.mountPoint} ${s.mountPoint}";
+
+  # `install -d` applies -o/-g/-m to the named leaves only, so the ancestors it
+  # creates stay root-owned; they are created plainly here and chowned
+  # non-recursively, which also fixes ancestors left root-owned by earlier runs.
+  # The guest home is never listed: it stays user-owned, mode 0700.
+  prepareOwnershipScript = s: let
+    bin = "${pkgs.coreutils}/bin";
+    dirs = concatStringsSep " " (ancestorDirs g.user.home (pathsFor s).base);
+  in
+    pkgs.writeShellScript "tartarus-overlay-own-${s.tag}" ''
+      set -e
+      ${bin}/install -d ${dirs}
+      ${bin}/chown ${g.user.name}:users ${dirs}
+    '';
 
   # Mount point parents under the home are created user-owned so home-manager
   # can still write there (a root-owned parent blocks it). tmpfiles runs after
@@ -102,10 +128,16 @@ in {
         # path to its mount unit and adds Requires/After. `optionals`:
         # containers get the lower as an nspawn bind, not a systemd mount unit.
         extraSystemdUnitConfig.RequiresMountsFor = [g.user.home] ++ optionals g.isVm [(pathsFor s).lower];
-        extraSystemdServiceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-        };
+        extraSystemdServiceConfig =
+          {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          }
+          // lib.optionalAttrs (ancestorDirs g.user.home (pathsFor s).base != []) {
+            # The home-relative ancestors must be user-owned before
+            # home-manager activation writes `~/.local/state/nix` under them.
+            ExecStartPre = prepareOwnershipScript s;
+          };
       })
       shares);
 

@@ -19,6 +19,7 @@
     filter
     filterAttrs
     hasAttr
+    hasPrefix
     head
     length
     mapAttrsToList
@@ -26,6 +27,30 @@
     types
     unique
     ;
+
+  # `systemd-nspawn` flags the engine derives itself for a container
+  # (`--private-users` from `privateUsers`, `--bind`/`--bind-ro` from the CA and
+  # share mounts, `--private-network` from `privateNetwork`). `container.extraFlags`
+  # is appended verbatim, so any of these would let a guest void its own
+  # sandbox; they are rejected instead.
+  reservedContainerFlags = [
+    "--private-users"
+    "--bind="
+    "--bind-ro="
+    "--bind"
+    "--privileged"
+    "--capability"
+    "--drop-capability"
+    "-u"
+    "--private-network"
+  ];
+  # The user namespace a container actually runs with: its own override, or the
+  # host-wide default.
+  resolvedPrivateUsers = guest:
+    if guest.privateUsers == null
+    then config.tartarus.containers.privateUsers
+    else guest.privateUsers;
+  isolatesUserNamespace = value: value != "no" && value != "identity";
 
   # Platform from the consumer's `system` specialArg, never `pkgs` (forcing
   # `pkgs.stdenv` while reading a tartarus option trips nixpkgs' `_module.args`
@@ -66,6 +91,36 @@
       {
         assertion = guest.privateUsers == null || guest.kind == "container";
         message = "tartarus: guest '${name}' sets `privateUsers` but is not a `kind = \"container\"`; user namespacing (`systemd-nspawn --private-users`) is container-only.";
+      }
+      {
+        assertion =
+          guest.kind == "container"
+          || (
+            # Read the guest *definition*: the derived instance record `guest`
+            # does not carry the container passthroughs.
+            config.tartarus.guests.${name}.container.allowedDevices == []
+            && config.tartarus.guests.${name}.container.additionalCapabilities == []
+            && !config.tartarus.guests.${name}.container.enableTun
+            && config.tartarus.guests.${name}.container.extraFlags == []
+          );
+        message = "tartarus: guest '${name}' sets `container.*` but is not a `kind = \"container\"`; the systemd-nspawn passthroughs are container-only (a VM never sees them).";
+      }
+      {
+        assertion =
+          guest.kind != "container"
+          || all (f: !(any (p: hasPrefix p f) reservedContainerFlags)) config.tartarus.guests.${name}.container.extraFlags;
+        message = "tartarus: guest '${name}' passes a reserved flag in `container.extraFlags` (one of ${concatMapStringsSep ", " (p: "`${p}`") reservedContainerFlags}); `extraFlags` may not override flags the engine derives (user namespace, binds, capabilities, private network).";
+      }
+      {
+        assertion =
+          guest.kind != "container"
+          || (
+            config.tartarus.guests.${name}.container.allowedDevices == []
+            && config.tartarus.guests.${name}.container.additionalCapabilities == []
+            && !config.tartarus.guests.${name}.container.enableTun
+          )
+          || isolatesUserNamespace (resolvedPrivateUsers guest);
+        message = "tartarus: guest '${name}' requests `container.allowedDevices`/`additionalCapabilities`/`enableTun` but resolves to `privateUsers = \"${toString (resolvedPrivateUsers guest)}\"`; without `\"pick\"` (or a numeric base) the container shares the host user namespace, so granting devices or capabilities would hand them to host-root-equivalent processes.";
       }
       {
         assertion = !(isDarwin && any (s: s.overlay or false) guest.shares);
