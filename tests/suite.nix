@@ -3686,17 +3686,31 @@ in {
       T (lib.sort (a: b: a < b) hostGuestProxy.config.tartarus.proxy.resolvedListenAddresses == ["10.200.0.1" "10.201.0.1"]) "guest-hosted proxy listen addresses changed";
 
     # ---- nftables snapshots: DNS service guest --------------------------
-    # A VM client reaches a native container resolver across the bridges
-    # (`trs0` -> `trs1`); a native container client reaches it same-bridge.
+    # The allowance is source-matched per guest subnet, so it holds across the
+    # bridges (`trs0` -> `trs1`) and same-bridge (`trs1` -> `trs1`). A nested
+    # client needs no `10.202.0.0/24` rule: its container-host VM masquerades
+    # the query, so it arrives with a `10.200.0.x` source on `trs0`.
     "nft-dns/native-resolver-vm-client-udp" =
-      inStr "iifname \"trs0\" ip daddr 10.201.0.3 udp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNative;
+      inStr "ip saddr 10.200.0.0/24 ip daddr 10.201.0.3 udp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNative;
     "nft-dns/native-resolver-vm-client-tcp" =
-      inStr "iifname \"trs0\" ip daddr 10.201.0.3 tcp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNative;
-    "nft-dns/native-resolver-container-client" =
-      inStr "iifname \"trs1\" ip daddr 10.201.0.3 udp dport 53 counter accept comment \"dns-resolver\"" ctnForwardDnsNative;
+      inStr "ip saddr 10.200.0.0/24 ip daddr 10.201.0.3 tcp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNative;
+    "nft-dns/native-resolver-container-client-udp" =
+      inStr "ip saddr 10.201.0.0/24 ip daddr 10.201.0.3 udp dport 53 counter accept comment \"dns-resolver\"" ctnForwardDnsNative;
+    "nft-dns/native-resolver-container-client-tcp" =
+      inStr "ip saddr 10.201.0.0/24 ip daddr 10.201.0.3 tcp dport 53 counter accept comment \"dns-resolver\"" ctnForwardDnsNative;
+    "nft-dns/native-resolver-nested-client-udp" =
+      inStr "ip saddr 10.200.0.0/24 ip daddr 10.201.0.3 udp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNative;
+    "nft-dns/native-resolver-not-bridge-scoped" =
+      notInStr "iifname \"trs0\" ip daddr 10.201.0.3 udp dport 53" vmForwardDnsNative;
+    "nft-dns/native-resolver-not-bridge-scoped-tcp" =
+      notInStr "iifname \"trs0\" ip daddr 10.201.0.3 tcp dport 53" vmForwardDnsNative;
+    "nft-dns/native-resolver-not-bridge-scoped-container" =
+      notInStr "iifname \"trs1\" ip daddr 10.201.0.3 udp dport 53" ctnForwardDnsNative;
+    "nft-dns/native-resolver-not-bridge-scoped-container-tcp" =
+      notInStr "iifname \"trs1\" ip daddr 10.201.0.3 tcp dport 53" ctnForwardDnsNative;
     # A nested resolver is reached at its container-host VM's trunk IP.
     "nft-dns/nested-resolver-at-host-vm" =
-      inStr "iifname \"trs0\" ip daddr 10.200.0.9 udp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNested;
+      inStr "ip saddr 10.200.0.0/24 ip daddr 10.200.0.9 udp dport 53 counter accept comment \"dns-resolver\"" vmForwardDnsNested;
     "nft-dns/no-legacy-network-rule" =
       notInStr "network-vm-dns" vmForwardDnsNative;
 

@@ -119,6 +119,14 @@
       then null
       else reachableIp dnsResolver;
 
+    # Every subnet that can legitimately originate a resolver query: VMs
+    # (`trs0`) and native containers (`trs1`). A nested container (`trs2`) is
+    # deliberately absent: its container-host VM masquerades the query with
+    # `inner-masq` (nix/guest/container-host.nix), so it reaches the resolver
+    # with a `10.200.0.x` source and matches `ids.vmSubnet`. The host does not
+    # even route `10.202.0.0/24`, so an `innerSubnet` rule could never match.
+    dnsSourceSubnets = [ids.vmSubnet ids.ctnSubnet];
+
     # Per-guest `firewall.allow` is an *input* (host-service) allowance. It is
     # never emitted in `forward`, so it can never become an egress backdoor.
     # A bare address/subnet (no spaces) is expanded to a source allowance; a
@@ -305,14 +313,20 @@
         )
         enabledNames;
 
-      # Forward DNS to the resolver guest (`tartarus.dns.location`), per client
-      # kind: a VM client arrives on `trs0`, a native container client on
-      # `trs1`, so both directions of the cross-bridge pair are covered. The
-      # target is the resolver's host-reachable IP (a nested resolver is
-      # reached at its container-host VM). Must precede the same-bridge drop.
+      # Forward DNS to the resolver guest (`tartarus.dns.location`). The
+      # allowance is source-matched rather than `iifname`-matched, so it never
+      # depends on the chains' `policy accept`: a VM client comes from `trs0`, a
+      # native container from `trs1`, and a nested container's query reaches the
+      # host on `trs0` through its container-host VM. The target is the
+      # resolver's host-reachable IP (a nested resolver is reached at its
+      # container-host VM). Must precede the same-bridge drop.
       dnsForwardRules =
-        optionalString (dnsResolverIp != null)
-        "iifname \"${bridge}\" ip daddr ${dnsResolverIp} udp dport 53 counter accept comment \"dns-resolver\"\niifname \"${bridge}\" ip daddr ${dnsResolverIp} tcp dport 53 counter accept comment \"dns-resolver\"";
+        optionalString (dnsResolverIp != null) (
+          concatMapStringsSep "\n" (
+            net: "ip saddr ${net} ip daddr ${dnsResolverIp} udp dport 53 counter accept comment \"dns-resolver\"\nip saddr ${net} ip daddr ${dnsResolverIp} tcp dport 53 counter accept comment \"dns-resolver\""
+          )
+          dnsSourceSubnets
+        );
 
       setSection = optionalString useSet ''
         set ${srcSetName} {
@@ -396,6 +410,12 @@
         ${optionalString proxyIsGuest "ip daddr ${targetIp} counter return comment \"proxy-no-masq\""}
         ${optionalString hasVm "ip saddr ${ids.vmSubnet} oifname != \"${ids.vmBridge}\" oifname != \"${ids.ctnBridge}\" counter masquerade comment \"vm-masq\""}
         ${optionalString hasCtn "ip saddr ${ids.ctnSubnet} oifname != \"${ids.vmBridge}\" oifname != \"${ids.ctnBridge}\" counter masquerade comment \"ctn-masq\""}
+        ${optionalString (dnsResolverIp != null) (
+          concatMapStringsSep "\n" (
+            net: "ip saddr ${net} ip daddr ${dnsResolverIp} udp dport 53 counter masquerade comment \"dns-resolver-snat\"\nip saddr ${net} ip daddr ${dnsResolverIp} tcp dport 53 counter masquerade comment \"dns-resolver-snat\""
+          )
+          dnsSourceSubnets
+        )}
         ${relayHairpin}
       }
     '';
