@@ -582,7 +582,10 @@ pid, so there is no `/proc` equivalent — macOS relies on the directory scan.
 - On `unix`, an accepted peer's uid is checked (`SO_PEERCRED` on Linux,
   `getpeereid`/`LOCAL_PEERCRED` on macOS) as defence-in-depth. Linux fails closed
   on a foreign uid; macOS degrades to the socket mode/ownership guarantee when no
-  uid can be read. No `/proc`, no peer-process attestation, no guest identity is
+  uid can be read. Uid 0 is accepted alongside the server user: root bypasses the
+  `0600` socket permissions and can read the key material anyway, so accepting it
+  grants nothing new. This is what lets a `sudo` rebuild reuse a preserved
+  `SSH_AUTH_SOCK`. No `/proc`, no peer-process attestation, no guest identity is
   ever derived from the OS.
 - Private keys are `0600`; certificates are `0644`.
 

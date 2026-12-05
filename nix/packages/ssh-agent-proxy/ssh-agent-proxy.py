@@ -1766,12 +1766,17 @@ def _unix_peer_uid(sock) -> Optional[int]:
 def authorize_unix_peer(
     sock, *, expected_uid: Optional[int] = None, platform: Optional[str] = None
 ) -> Optional[int]:
-    """Refuse an AF_UNIX peer that is not the server user.
+    """Refuse an AF_UNIX peer that is neither the server user nor uid 0.
 
     Linux `SO_PEERCRED` is authoritative, so a missing credential or a different
     uid fails closed (`RuntimeError`). Darwin can only report a uid and, when it
     cannot, degrades to the socket mode/ownership guarantee (the 0600 socket is
     the real guard) rather than accepting an unverifiable identity.
+
+    Root is accepted alongside the server user. It holds CAP_DAC_OVERRIDE, so the
+    0600 socket never blocked it and it could read the key material directly;
+    admitting it therefore grants no privilege it did not already have. This is
+    what lets `sudo` rebuilds reuse a preserved `SSH_AUTH_SOCK`.
     """
     if expected_uid is None:
         expected_uid = getuid()
@@ -1789,9 +1794,10 @@ def authorize_unix_peer(
             "cannot read the unix peer's credentials; refusing the connection"
         )
     _pid, uid, _gid = cred
-    if uid != expected_uid:
+    if uid != expected_uid and uid != 0:
         raise RuntimeError(
-            f"unix peer uid {uid} is not the server user uid {expected_uid}"
+            f"unix peer uid {uid} is not the server user uid {expected_uid} "
+            "and is not root"
         )
     return uid
 
