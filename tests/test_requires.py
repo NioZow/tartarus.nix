@@ -193,10 +193,13 @@ def test_nested_ctn_start_escalates_to_host_vm(monkeypatch):
     monkeypatch.setattr(ctn, "require_template", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(ctn.ssh, "is_running", lambda _config, _name: False)
     monkeypatch.setattr(ctn.ca, "ensure_ctn_certs", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(ctn, "run_sudo", lambda *_args, **_kwargs: pytest.fail("nixos-container was invoked"))
-    monkeypatch.setattr(
-        ctn, "run_sudo_quiet", lambda *_args, **_kwargs: pytest.fail("nixos-container was invoked")
-    )
+
+    def _forbid_root(cmd, **_kwargs):
+        # The CLI never escalates: no privileged argv may contain `sudo`.
+        assert "sudo" not in cmd, f"escalated argv {cmd}"
+        pytest.fail("nixos-container was invoked")
+
+    monkeypatch.setattr(ctn, "run_root", _forbid_root)
     vm_calls: list[tuple] = []
     monkeypatch.setattr(
         vm,

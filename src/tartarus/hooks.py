@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import privilege
 from .errors import TartarusError
 from .output import info, warn
 
@@ -50,6 +51,12 @@ _ENV_NAMES = {
     "event": "TARTARUS_EVENT",
     "phase": "TARTARUS_PHASE",
 }
+
+# Names a hook may never receive from `_ENV_NAMES`. `PATH` decides which binary
+# a hook command runs, and `SSH_AUTH_SOCK` would hand the user's agent socket to
+# a shell command; both are forced in `run_hooks` rather than left to whatever
+# the current key set of `_ENV_NAMES` happens to be.
+_RESERVED_ENV = ("PATH", "SSH_AUTH_SOCK")
 
 
 @dataclass(frozen=True)
@@ -238,13 +245,21 @@ def run_hooks(
     """Run every hook matching ``event``/``phase``/``name``/``kind``, in order.
 
     Hooks run as the invoking user with ``/bin/sh -c`` (never through sudo) and
-    inherit stdout/stderr so their output is visible in the terminal. The
-    working directory is the user's home, which is where a hand-written
+    inherit stdout/stderr so their output is visible in the terminal. Under
+    ``sudo`` the child is forked with the invoking user's uid/gid
+    (:func:`tartarus.privilege.subprocess_identity`), so a hook never runs as
+    root. The working directory is the user's home, which is where a hand-written
     command reasonably expects to start.
+
+    A root process additionally has to clear :func:`_assert_hooks_trusted`
+    first, so an inherited or user-writable ``hooks.toml`` can never decide
+    what runs as root.
     """
     hooks = config.hooks_for(event, phase, name, template=template, kind=kind)
     if not hooks:
         return
+
+    _assert_hooks_trusted(config.hooks_path)
 
     cwd = config.home_dir if os.path.isdir(config.home_dir) else None
     values = {
@@ -255,11 +270,22 @@ def run_hooks(
         "event": event,
         "phase": phase,
     }
-    env_extra = {variable: values[key] for key, variable in _ENV_NAMES.items()}
+    env_extra = {
+        variable: values[key] for key, variable in _ENV_NAMES.items() if variable not in _RESERVED_ENV
+    }
 
     for hook in hooks:
         command = substitute(hook.command, values)
-        env = {**os.environ, **env_extra}
+        # Under `sudo` the inherited environment belongs to root; this retargets
+        # HOME/USER/LOGNAME/XDG_* at the invoking user so the hook sees its own
+        # account (a no-op for an unprivileged run).
+        #
+        # `env_extra` is merged *first* and `PATH` is forced *last*, so the
+        # protection is a property of this merge order rather than of the key
+        # set of `_ENV_NAMES`: however that set grows, a hook can neither pick
+        # its own `PATH` nor inherit an SSH agent socket.
+        env = {**env_extra, **privilege.child_environment()}
+        env["PATH"] = privilege.SAFE_PATH
         if config.log:
             info(f"hook {event}.{phase}: {hook.description or command}")
 
@@ -278,21 +304,88 @@ def run_hooks(
         warn(f"hook {event}.{phase} failed for '{name}' ({detail}): {command}")
 
 
+def _assert_hooks_trusted(hooks_path: Path | None) -> None:
+    """Refuse to run hooks as root unless the hooks file is root's own.
+
+    ``hooks.toml`` holds shell commands, and the default location is the
+    invoking user's own config directory, which they can rewrite at any time.
+    Executing it from a root process would be a command-execution primitive
+    handed to that user, so a root run is gated on three conditions:
+
+    * the process must be sudoed. A plain root shell (``sudo -i``) has no
+      invoking user to drop to, so hooks are refused outright instead of being
+      run with root's authority;
+    * the hooks file must be owned by uid 0;
+    * neither the file nor its parent directory may be group- or
+      world-writable, otherwise the user can replace the contents between the
+      check and the execution.
+
+    Only the hooks *file* decides this: a config.toml next to it may stay
+    user-owned, because config.toml is data while hooks are code.
+
+    The "is this process root" test is :func:`tartarus.privilege.effective_root`
+    (the kernel's euid) rather than the patchable :func:`~tartarus.privilege.is_root`
+    gate: what may be executed needs the real privilege level, not the CLI's
+    policy mode.
+    """
+    if not privilege.effective_root():
+        return
+    if not privilege.is_sudoed():
+        raise TartarusError(
+            "hooks are not run in a plain root shell: run the command as your own "
+            "account instead (`tartarus <cmd>` without `sudo`)"
+        )
+    if hooks_path is None:
+        raise TartarusError("hooks are refused under sudo: the hooks file location is unknown")
+
+    try:
+        status = os.stat(hooks_path)
+        parent = os.stat(hooks_path.parent)
+    except OSError as exc:
+        raise TartarusError(f"hooks are refused under sudo: cannot inspect {hooks_path}: {exc}") from exc
+
+    if status.st_uid != 0:
+        raise TartarusError(
+            f"hooks are refused under sudo: {hooks_path} is owned by uid "
+            f"{status.st_uid}, not root. Run the command as your own account "
+            "instead (`tartarus <cmd>` without `sudo`)."
+        )
+    if status.st_mode & 0o022 or parent.st_mode & 0o022:
+        raise TartarusError(
+            f"hooks are refused under sudo: {hooks_path} or its directory is "
+            "writable by group or other, so its contents are not trustworthy"
+        )
+
+
 def _run_one(hook: Hook, command: str, env: dict[str, str], cwd: str | Path | None) -> tuple[str, int | None] | None:
     """Run one hook, retrying on failure; return ``(reason, exit)`` or ``None``.
 
     ``reason`` is ``"exit"`` for a non-zero exit status or ``"timeout"`` when
     the attempt outlived ``timeout``. The last attempt's outcome is reported.
+
+    Under ``sudo`` the attempt is forked with ``setgroups``/``setgid``/
+    ``setuid`` to the invoking user (``privilege.subprocess_identity``), so a
+    hook never runs as root and never leaves root-owned files behind. The exit
+    status and the timeout stay observable in this process, which is why the
+    identity is dropped by ``subprocess`` rather than by a separate fork.
     """
     attempts = hook.retries + 1
     failure: tuple[str, int | None] | None = None
+    identity = privilege.subprocess_identity()
     for attempt in range(attempts):
         if attempt:
             time.sleep(hook.retry_delay)
         try:
             # `check=True` would turn a non-zero exit into `CalledProcessError`,
             # but a failed hook is an expected outcome for the retry/abort logic.
-            result = subprocess.run(["/bin/sh", "-c", command], cwd=cwd, env=env, timeout=hook.timeout, check=False)
+            result = subprocess.run(
+                ["/bin/sh", "-c", command],
+                cwd=cwd,
+                env=env,
+                timeout=hook.timeout,
+                check=False,
+                **identity,
+            )
         except subprocess.TimeoutExpired:
             failure = ("timeout", None)
             continue

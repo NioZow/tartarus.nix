@@ -28,9 +28,10 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
-from . import ssh
+from . import privilege, ssh
 from .config import Config
 from .errors import TartarusError
 from .output import info
@@ -139,6 +140,40 @@ def _x509_host_crt(config: Config) -> Path:
     return config.x509_ca_dir / "host" / X509_HOST_CRT_NAME
 
 
+def _mkdir_owned(path: Path, root: Path) -> None:
+    """Create ``path`` and hand it, and every ancestor it created, to the user.
+
+    ``sudo tartarus ...`` runs this code as root, so ``mkdir`` produces a
+    ``root:root`` directory inside the invoking user's tree. That is the same
+    defect as a root-owned key file, one level up: the generated unprivileged
+    ``ExecStartPre`` cannot create or ``chmod`` anything beneath a directory it
+    does not own, so the guest is never created. The directory is therefore
+    handed over as soon as it exists, not only by the trailing adoption pass.
+
+    ``parents=True`` may create several intermediate directories at once
+    (``ssh-ca/machines/<kind>/<name>`` adds three), so the walk repairs the
+    whole chain up to and including ``root``. Everything above ``root`` belongs
+    to the user already and is never touched. ``privilege.chown_invoking`` is
+    the only ownership helper used: it is a no-op unless the process is sudoed
+    root, it keeps a non-root group, and it never follows a symlink.
+
+    Args:
+        path: The directory to create, with any missing parents.
+        root: The CA tree the directory lives in (``config.ssh_ca_dir`` or
+            ``config.x509_ca_dir``); the ownership repair stops here.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+
+    if path != root and root not in path.parents:
+        privilege.chown_invoking(path)
+        return
+
+    for directory in [path, *path.parents]:
+        privilege.chown_invoking(directory)
+        if directory == root:
+            break
+
+
 # --- SSH CA ---------------------------------------------------------------
 
 
@@ -146,7 +181,7 @@ def _ensure_ssh_ca(config: Config) -> Path:
     """Create the shared Ed25519 SSH CA keypair if missing; return the key."""
     ca_key = _ssh_ca_key(config)
     ca_pub = ssh_ca_pub(config)
-    ca_key.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(ca_key.parent, config.ssh_ca_dir)
 
     if not ca_key.exists():
         info(f"Generating shared guest SSH CA key: {ca_key}")
@@ -175,7 +210,7 @@ def _sign_ssh_host_key(config: Config, kind: str, name: str) -> None:
     """Ensure a signed Ed25519 host key/cert for one guest, mirroring sign_guest."""
     ca_key = _ssh_ca_key(config)
     guest_dir = ssh_machine_dir(config, kind, name)
-    guest_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(guest_dir, config.ssh_ca_dir)
 
     host_key = guest_dir / SSH_HOST_KEY_NAME
     host_pub = guest_dir / f"{SSH_HOST_KEY_NAME}.pub"
@@ -236,7 +271,7 @@ def _write_extfile(path: Path, eku: str) -> None:
 def _ensure_x509_ca(config: Config) -> None:
     ca_key = _x509_ca_key(config)
     ca_crt = _x509_ca_crt(config)
-    ca_key.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(ca_key.parent, config.x509_ca_dir)
 
     if not ca_key.exists():
         info("Generating X509 root CA...")
@@ -279,7 +314,7 @@ def _ensure_x509_ca(config: Config) -> None:
 def _ensure_x509_host_cert(config: Config) -> None:
     """Ensure the host's own server certificate exists (all server OIDs)."""
     host_dir = config.x509_ca_dir / "host"
-    host_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(host_dir, config.x509_ca_dir)
     host_key = _x509_host_key(config)
     host_crt = _x509_host_crt(config)
 
@@ -346,7 +381,7 @@ def _ensure_x509_client_cert(config: Config, kind: str, name: str) -> None:
     """Ensure one guest's client keypair/cert and its local ``ca.crt`` copy."""
     ca_crt = _x509_ca_crt(config)
     guest_dir = x509_machine_dir(config, kind, name)
-    guest_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(guest_dir, config.x509_ca_dir)
 
     client_key = guest_dir / "client.key"
     client_crt = guest_dir / "client.crt"
@@ -453,7 +488,7 @@ def _ensure_x509_admin_cert(config: Config) -> None:
     _ensure_x509_ca(config)
     ca_crt = _x509_ca_crt(config)
     admin_dir = x509_machine_dir(config, "host", "admin")
-    admin_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(admin_dir, config.x509_ca_dir)
 
     client_key = admin_dir / "client.key"
     client_crt = admin_dir / "client.crt"
@@ -526,23 +561,87 @@ def _ensure_x509_admin_cert(config: Config) -> None:
 # --- public entry points --------------------------------------------------
 
 
+def _adopt(config: Config) -> None:
+    """Repair root ownership of the CA trees before (and after) an ``ensure``.
+
+    ``sudo tartarus ...`` creates these files as root, and the unprivileged
+    ``ExecStartPre`` cannot ``chmod`` what root owns. Called first and last by
+    every public ``ensure``: first so a pre-existing root-owned tree is fixed
+    before the first ``chmod``, last so the files this call created are adopted
+    too.
+    """
+    privilege.adopt_artifacts(config.ssh_ca_dir, config.x509_ca_dir)
+
+
+def _adopt_after(config: Config) -> None:
+    """Adopt the CA trees after an ``ensure`` body without hiding its error.
+
+    Every public ``ensure`` calls this from its ``finally``, so it runs whether
+    the body succeeded or raised. A raise from here would otherwise replace the
+    body's exception and hide the real cause, which is exactly the failure mode
+    that is hard to diagnose.
+
+    When the body raised, a failure here is swallowed: the leading :func:`_adopt`
+    has already reported any tree it could not repair, and the body's error is
+    the one worth surfacing. When the body succeeded, the failure is reported,
+    because nothing else would mention that the freshly written material stayed
+    root-owned.
+
+    Args:
+        config: The configuration whose CA trees are adopted.
+
+    Raises:
+        TartarusError: If the body succeeded and the adoption failed. The message
+            names both trees that could not be adopted.
+    """
+    if sys.exc_info()[0] is not None:
+        try:
+            _adopt(config)
+        except TartarusError:
+            # never mask the body's exception: it is the real cause
+            pass
+        return
+
+    try:
+        _adopt(config)
+    except TartarusError as error:
+        raise TartarusError(
+            "CA material was written but could not be adopted in "
+            f"{config.ssh_ca_dir} and {config.x509_ca_dir}: {error}"
+        ) from error
+
+
 def ensure_user_ssh(config: Config) -> None:
     """Create the shared ``~/.ssh/tartarus`` key and ``known_hosts_trs``."""
-    ssh.ensure_user_ssh_key(config)
-    ssh.ensure_known_hosts_trs(config, ssh_ca_pub(config))
+    _adopt(config)
+    try:
+        ssh.ensure_user_ssh_key(config)
+        ssh.ensure_known_hosts_trs(config, ssh_ca_pub(config))
+    finally:
+        # the trailing pass must run even when the body fails: a half-created
+        # root-owned file would otherwise stay unrepairable for the user
+        _adopt_after(config)
 
 
 def ensure_ssh_host_key(config: Config, kind: str, name: str) -> None:
     """Ensure a CA-signed SSH host keypair exists for the guest."""
-    _ensure_ssh_ca(config)
-    _sign_ssh_host_key(config, kind, name)
+    _adopt(config)
+    try:
+        _ensure_ssh_ca(config)
+        _sign_ssh_host_key(config, kind, name)
+    finally:
+        _adopt_after(config)
 
 
 def ensure_x509_client_cert(config: Config, kind: str, name: str) -> None:
     """Ensure the X509 CA, host server cert and a signed client cert exist."""
-    _ensure_x509_ca(config)
-    _ensure_x509_host_cert(config)
-    _ensure_x509_client_cert(config, kind, name)
+    _adopt(config)
+    try:
+        _ensure_x509_ca(config)
+        _ensure_x509_host_cert(config)
+        _ensure_x509_client_cert(config, kind, name)
+    finally:
+        _adopt_after(config)
 
 
 def ensure_clipboard_admin_cert(config: Config) -> None:
@@ -554,19 +653,39 @@ def ensure_clipboard_admin_cert(config: Config) -> None:
     certificate is optional and only needed for a certificate-auth admin
     listener.
     """
-    _ensure_x509_ca(config)
-    _ensure_x509_admin_cert(config)
+    _adopt(config)
+    try:
+        _ensure_x509_ca(config)
+        _ensure_x509_admin_cert(config)
+    finally:
+        _adopt_after(config)
 
 
 def ensure_vm_certs(config: Config, name: str) -> None:
     """SSH + X509 material for a MicroVM's canonical instance (base name)."""
-    ensure_ssh_host_key(config, "microvm", name)
-    ensure_user_ssh(config)
-    ensure_x509_client_cert(config, "microvm", name)
+    _adopt(config)
+    try:
+        ensure_ssh_host_key(config, "microvm", name)
+        ensure_user_ssh(config)
+        ensure_x509_client_cert(config, "microvm", name)
+    finally:
+        _adopt_after(config)
 
 
 def ensure_ctn_certs(config: Config, name: str) -> None:
-    """SSH + X509 material for a container's canonical instance (base name)."""
-    ensure_ssh_host_key(config, "containers", name)
-    ensure_user_ssh(config)
-    ensure_x509_client_cert(config, "containers", name)
+    """SSH + X509 material for a container's canonical instance (base name).
+
+    ``name`` may also be a spawned instance (``box-2``): a container's CA
+    directories are keyed by the guest's own name
+    (``machines/containers/<name>``), and an ad-hoc instance's registration binds
+    exactly those, so issuing them under the instance name is what makes the
+    inherited cert bind have a target. The material is adopted into the invoking
+    user's ownership by :func:`_adopt_after`, exactly like the canonical path.
+    """
+    _adopt(config)
+    try:
+        ensure_ssh_host_key(config, "containers", name)
+        ensure_user_ssh(config)
+        ensure_x509_client_cert(config, "containers", name)
+    finally:
+        _adopt_after(config)

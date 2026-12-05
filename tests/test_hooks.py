@@ -28,6 +28,7 @@ import pytest
 # Make the package importable when run with a bare interpreter (no venv).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from tartarus import hooks, privilege  # noqa: E402
 from tartarus.config import Config, load_config  # noqa: E402
 from tartarus.errors import TartarusError  # noqa: E402
 from tartarus.hooks import Hook, load_hooks, run_hooks, substitute  # noqa: E402
@@ -434,6 +435,29 @@ def test_run_hooks_substitutes_tokens_and_exports_env(tmp_path):
 
     assert substituted.read_text() == "tokens=notes-2|notes|vm|7|start|after\n"
     assert exported.read_text() == "env=notes-2|notes|vm|7|start|after\n"
+
+
+def test_run_hooks_env_extra_cannot_override_path_or_agent(tmp_path, monkeypatch):
+    """A hook's PATH stays ``SAFE_PATH`` and no ``SSH_AUTH_SOCK`` reaches it.
+
+    ``env_extra`` is derived from ``_ENV_NAMES``, so the test rewires that map
+    onto the two reserved names and pushes hostile values through the tokens
+    that feed it. This reproduces exactly what a future ``_ENV_NAMES`` entry
+    could do, and the assembled environment must still be safe: the guarantee
+    belongs to the merge order, not to the current key set.
+    """
+    monkeypatch.setattr(hooks, "_ENV_NAMES", {"name": "PATH", "template": "SSH_AUTH_SOCK"})
+    # Drop the runner's own agent socket so the assertion is about `env_extra`
+    # alone: `child_environment` legitimately keeps a socket the invoking user
+    # owns, and that would otherwise mask whether `/tmp/x` slipped through.
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    out = tmp_path / "out"
+    command = f"printf '%s|%s\\n' \"$PATH\" \"${{SSH_AUTH_SOCK-<unset>}}\" > {out}"
+    config = make_config(tmp_path, [hook(command=command)])
+
+    run_hooks(config, "start", "after", "/tmp/evil", template="/tmp/x", kind="vm")
+
+    assert out.read_text() == f"{privilege.SAFE_PATH}|<unset>\n"
 
 
 def test_run_hooks_missing_guest_id_substitutes_empty(tmp_path):

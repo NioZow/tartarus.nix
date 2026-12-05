@@ -8,9 +8,18 @@
 # `programs.ssh.includes`, so they never mix with the rest of the user's SSH
 # configuration.
 #
-# Enable it per host with:
+# It is ON by default, because the CLI shells out to a bare `ssh <guest>`.
+# Without this fragment that connection has no IdentityFile (the shared
+# `~/.ssh/tartarus` key), no `@cert-authority` known_hosts for the tartarus CA,
+# and no ProxyCommand for a VSOCK or vmnet-only guest, so every guest login
+# fails with an authentication or host-key error and the user has to edit
+# `~/.ssh/config` by hand before anything works.
 #
-#   tartarus.ssh.client.enable = true;
+# Opt out per host with:
+#
+#   tartarus.ssh.client.enable = false;
+#
+# (or, under a tartarus host, `home-manager.users.<user>.tartarus.ssh.client`).
 {
   config,
   lib,
@@ -297,9 +306,21 @@
       if hostUser != null && (hostUser.uid or null) != null
       then hostUser.uid
       else 1000;
+
+  # One fragment per *runtime* instance, written by the CLI when it spawns a
+  # container (`write_instance_ssh_block` in `src/tartarus/ctn.py`): a spawned
+  # instance has no Nix declaration, so the generated `configFile` above cannot
+  # know it and `ssh <instance>` would resolve the bare name through DNS. The
+  # directory is only a place to drop files in; home-manager cannot write it, so
+  # this module only makes sure it exists (a keep-file, since home.file creates
+  # the parent directories) and includes it.
+  configDir = builtins.dirOf cfg.configFile;
+  runtimeGlob = "~/${configDir}/runtime/*";
 in {
   options.tartarus.ssh.client = {
-    enable = mkEnableOption "the tartarus SSH client configuration";
+    # `mkEnableOption` keeps this a normal opt-out toggle; the default is
+    # flipped because the CLI runs `ssh <guest>` directly (see the header).
+    enable = mkEnableOption "the tartarus SSH client configuration" // {default = true;};
 
     configFile = mkOption {
       type = types.str;
@@ -386,10 +407,22 @@ in {
       }
 
       (lib.mkIf cfg.include {
-        includes = lib.mkOrder 1100 ["~/${cfg.configFile}"];
+        includes = lib.mkMerge [
+          (lib.mkOrder 1100 ["~/${cfg.configFile}"])
+          # Ordered *after* the generated fragment, so an explicit block for a
+          # declared guest always wins over a leftover runtime one, and a
+          # runtime fragment can only ever add a name the configuration does not
+          # declare. 1150 leaves the surrounding 1000/1200 orders untouched.
+          (lib.mkOrder 1150 [runtimeGlob])
+        ];
       })
     ];
 
     home.file."${cfg.configFile}".text = configFile;
+
+    # `home.file` creates every missing parent, so this keep-file is what makes
+    # `~/.ssh/config.d/runtime` a real user-writable directory on a fresh
+    # system; the CLI's atomic writes need the directory to exist beforehand.
+    home.file."${configDir}/runtime/.keep".text = "";
   };
 }

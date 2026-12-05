@@ -42,8 +42,27 @@
   # Per-guest ssh-agent-proxy transport marker. `unix` selects the
   # host→guest SSH-forwarded Unix socket; the bridge then runs mTLS *inside*
   # the SSH tunnel with the tartarus client certificate, so per-guest
-  # `machine` rules keep working (plan §1.1).
-  sshUnix = (services.sshAgentProxyTransport or "vsock") == "unix";
+  # `machine` rules keep working (plan §1.1). `tcp` is honoured explicitly so a
+  # guest never dials a VSOCK endpoint its host does not bind; any other value
+  # resolves to the transport this guest can actually reach (`connection`).
+  sshMarker = services.sshAgentProxyTransport or "vsock";
+  sshUnix = sshMarker == "unix";
+  sshTransport =
+    if sshUnix
+    then "unix"
+    else if sshMarker == "tcp"
+    then "tcp"
+    else connection.transport;
+  # The host endpoint matching `sshTransport`. `%t`-local work stays in the
+  # guest; this is only the `host` upstream's address. A VSOCK CID stays `2`,
+  # and a guest forced onto `tcp` while its platform has VSOCK dials the
+  # bridge address (`serviceHost` would still answer `2`).
+  sshHost =
+    if sshTransport != "tcp"
+    then connection.host
+    else if sshMarker == "tcp"
+    then p.hostIP
+    else p.serviceHost;
 
   sudoAuthProxy = import ../packages/sudo-auth-proxy {inherit inputs;};
   sshAgentProxyPkg = import ../packages/ssh-agent-proxy {inherit inputs;};
@@ -176,6 +195,13 @@ in {
               # default `~/.config/ssh-agent-proxy/config.toml`.
               configPath = "${g.user.home}/.config/ssh-agent-proxy/server.toml";
               setSshAuthSock = true;
+              # The shared module orders the unit after `graphical-session.target`
+              # so an `auth = "ask"` prompt inherits the session's DISPLAY. A
+              # headless guest never reaches that target, so the proxy would stay
+              # inactive and SSH_AUTH_SOCK would point at a dead socket. Start it
+              # with the user manager there instead. Darwin keeps the graphical
+              # ordering (its launchd agent has no systemd targets to override).
+              headless = !p.isDarwin && !g.graphical;
               settings = {
                 upstream = [
                   # Local agent first: it is the default `key.socket` and the
@@ -186,10 +212,7 @@ in {
                   }
                   ({
                       name = "host";
-                      transport =
-                        if sshUnix
-                        then "unix"
-                        else connection.transport;
+                      transport = sshTransport;
                       port = 65000;
                       security = {
                         transport_encryption =
@@ -207,7 +230,7 @@ in {
                       };
                     }
                     // optionalAttrs (!sshUnix) {
-                      host = connection.host;
+                      host = sshHost;
                       cid = connection.cid;
                     }
                     // optionalAttrs sshUnix {
@@ -250,16 +273,8 @@ in {
         # `graphical-session.target` so an `auth = "ask"` prompt inherits the
         # session's DISPLAY. A headless guest never reaches that target, so
         # the proxy would stay inactive and SSH_AUTH_SOCK would point at a
-        # dead socket. Start it with the user manager there instead. Darwin
-        # keeps the graphical ordering (its launchd agent has no systemd
-        # targets to override).
-        (mkIf (services.sshAgentProxy && !p.isDarwin && !g.graphical) {
-          systemd.user.services.ssh-agent-proxy = {
-            Install.WantedBy = lib.mkForce ["default.target"];
-            Unit.After = lib.mkForce [];
-            Unit.PartOf = lib.mkForce [];
-          };
-        })
+        # dead socket. `headless` (set on the server block above) starts it
+        # with the user manager instead.
 
         (mkIf services.clipboardBridge {
           tartarus.clipboard-bridge.client = {

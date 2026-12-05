@@ -33,6 +33,26 @@
   username = args.username or "user";
   isDarwin = lib.hasSuffix "-darwin" (args.system or builtins.currentSystem);
 
+  # Whether this host runs a graphical session. The host `ssh-agent-proxy` unit
+  # is ordered after `graphical-session.target` so an `auth = "ask"` prompt
+  # inherits the compositor's DISPLAY; a host that never reaches that target
+  # (a server with containers/VMs and no desktop) leaves the unit inactive and
+  # refuses every guest. Any enabled desktop keeps the graphical ordering, so a
+  # desktop setup is unchanged; only an evidently headless host switches to
+  # `default.target`.
+  hostGraphical = let
+    services = config.services or {};
+    desktopManager = services.desktopManager or {};
+    programs = config.programs or {};
+  in
+    (services.xserver.enable or false)
+    || (services.displayManager.enable or false)
+    || (services.greetd.enable or false)
+    || (desktopManager.plasma6.enable or false)
+    || (desktopManager.gnome.enable or false)
+    || (programs.hyprland.enable or false)
+    || (programs.sway.enable or false);
+
   # Phase 4 X509 layout -- read from the CA options (`nix/host/ca.nix`) rather
   # than re-deriving the paths here, so the on-disk layout stays in one place.
   ca = config.tartarus.ca.x509;
@@ -291,13 +311,20 @@
 
   # ---- ssh-agent-proxy host wiring (mirrors the sudo block above) ----------
   # A guest asks for the SSH-forwarded `unix` transport through the per-guest
-  # `services.sshAgentProxyTransport` marker; every other value keeps the
-  # platform's callback transport (`transportOf`). `resolution` is per listener
+  # `services.sshAgentProxyTransport` marker, and may force `tcp` with the same
+  # marker. Every other value (the option default is `vsock`) resolves to the
+  # platform's callback transport (`transportOf`), so a guest that has no VSOCK
+  # device -- a container, a Darwin VM, a `disableVsock` VM -- is never left
+  # dialling an endpoint this host does not bind. `resolution` is per listener
   # (`certificate` for unix, `tartarus` otherwise).
-  sshMarker = g: (g.services or {}).sshAgentProxyTransport or "vsock";
-  sshGuestTransport = g:
-    if sshMarker g == "unix"
+  sshMarker = g: (g.services or {}).sshAgentProxyTransport;
+  sshGuestTransport = g: let
+    marker = sshMarker g;
+  in
+    if marker == "unix"
     then "unix"
+    else if marker == "tcp"
+    then "tcp"
     else transportOf g;
   sshKinds = lib.unique (map (e: sshGuestTransport e.g) (listOf sshReq));
 
@@ -370,7 +397,7 @@
       cid = guestId e.name e.g;
       name = e.name;
     })
-    (filter (e: transportOf e.g == "vsock") sshEntries);
+    (filter (e: sshGuestTransport e.g == "vsock") sshEntries);
   sshTcpEntries =
     map (e: {
       ip = guestIP e.name e.g;
@@ -420,6 +447,10 @@ in {
       (mkIf needsSsh {
         tartarus.ssh-agent-proxy.server = {
           enable = mkDefault true;
+          # A host with no graphical session never reaches
+          # `graphical-session.target`; start the unit with the user manager
+          # there instead (the guest half does the same for a headless guest).
+          headless = mkDefault (!isDarwin && !hostGraphical);
           # Every listener is self-contained: the module's defaults cover
           # connect/handshake/decision timeouts, each entry names its own bind
           # target and security. Callback transports (`vsock`/`tcp`) are private

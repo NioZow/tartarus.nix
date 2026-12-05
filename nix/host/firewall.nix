@@ -239,15 +239,17 @@
       # VSOCK is Linux-VM-only; containers (and any VM with `disableVsock`)
       # fall back to TCP and need the matching host-service ports opened.
       isTcp = g: kind == "container" || g.services.disableVsock;
+      # The ssh-agent-proxy transport this guest actually dials. The per-guest
+      # marker is authoritative when it names a callback transport (`tcp`, which
+      # also covers a VM kept off VSOCK); otherwise the platform decides.
+      # `unix` is an SSH RemoteForward and needs no TCP port (plan Phase 3
+      # item 20), so 65000 is opened only when this resolves to `tcp`.
+      sshTcp = g: let
+        marker = (g.services or {}).sshAgentProxyTransport or "vsock";
+      in
+        marker != "unix" && (marker == "tcp" || isTcp g);
       needsClip = any (g: g.services.clipboardBridge && isTcp g) (attrValues enabledInst);
-      # The `unix` ssh-agent-proxy transport is an SSH RemoteForward over the
-      # single host AF_UNIX socket: no TCP port is opened (plan Phase 3 item 20).
-      needsSsh = any (
-        g:
-          g.services.sshAgentProxy
-          && isTcp g
-          && (((g.services or {}).sshAgentProxyTransport or "vsock") != "unix")
-      ) (attrValues enabledInst);
+      needsSsh = any (g: g.services.sshAgentProxy && sshTcp g) (attrValues enabledInst);
       needsSudo = any (g: g.services.sudoAuthProxy && isTcp g) (attrValues enabledInst);
 
       tcpRules = concatStringsSep "\n" (
@@ -569,13 +571,18 @@
     hostServiceRule = svc: port:
       optionalString (g.services.${svc} or false)
       "ip daddr ${p.gateway} tcp dport ${toString port} counter accept comment \"${svc}\"";
+    # The ssh-agent-proxy upstream: `unix` has no port (SSH RemoteForward) and
+    # VSOCK bypasses IP filtering, so 65000 is opened only when this guest dials
+    # it over TCP -- i.e. when its marker says `tcp`, or when the platform has
+    # no VSOCK device (containers, Darwin, `disableVsock`).
+    sshMarker = (g.services.sshAgentProxyTransport or "vsock");
+    sshUsesTcp =
+      (g.services.sshAgentProxy or false)
+      && sshMarker != "unix"
+      && (sshMarker == "tcp" || !(p.useVsock or false));
     hostServiceRules = concatStringsSep "\n" [
       (hostServiceRule "sudoAuthProxy" 65001)
-      # No port for the `unix` ssh-agent-proxy transport (SSH RemoteForward).
-      (optionalString (
-          (g.services.sshAgentProxy or false)
-          && (((g.services or {}).sshAgentProxyTransport or "vsock") != "unix")
-        )
+      (optionalString sshUsesTcp
         "ip daddr ${p.gateway} tcp dport 65000 counter accept comment \"sshAgentProxy\"")
       (hostServiceRule "clipboardBridge" 27795)
     ];

@@ -584,6 +584,22 @@
             Ignored on macOS (launchd).
           '';
         };
+
+        headless = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Start the server unit with the user manager instead of inside the
+            graphical session. `graphical-session.target` is only reached on a
+            host that runs a graphical session: on a headless host the default
+            ordering leaves the unit inactive, so every guest is refused on the
+            listener port. With `true` the unit is wanted by `default.target`
+            and carries no `After=`/`PartOf=` on the graphical target. Leave it
+            `false` on a desktop, where `auth = "ask"` prompts need the
+            compositor's `DISPLAY`/`WAYLAND_DISPLAY`. Ignored on macOS (launchd
+            has no systemd targets).
+          '';
+        };
       };
 
       bridge = {
@@ -1118,10 +1134,22 @@ in {
           # `auth = "ask"` rules raise a zenity/swiftDialog prompt, so the unit
           # must start inside the approver's graphical session to inherit the
           # compositor's DISPLAY/WAYLAND_DISPLAY (imported into the systemd user
-          # manager after default.target). Darwin ignores these Linux-only keys.
-          after = ["graphical-session.target"];
-          partOf = ["graphical-session.target"];
-          wantedBy = ["graphical-session.target"];
+          # manager after default.target). A headless host never reaches that
+          # target, so `headless = true` starts the unit with the user manager
+          # instead -- the same override the guest half applies for a headless
+          # guest. Darwin ignores these Linux-only keys.
+          after =
+            if server.headless
+            then []
+            else ["graphical-session.target"];
+          partOf =
+            if server.headless
+            then []
+            else ["graphical-session.target"];
+          wantedBy =
+            if server.headless
+            then ["default.target"]
+            else ["graphical-session.target"];
           restart = server.restart;
           restartSec = server.restartSec;
           environment = optionalAttrs (server.settings.agent_sockets == null) {

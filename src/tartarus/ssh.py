@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import NoReturn
 
-from . import system
+from . import privilege, system
 from .config import DEFAULT_SSH_RETRIES, DEFAULT_SSH_RETRY_DELAY, Config
 from .errors import TartarusError
 from .nix import flake
@@ -82,28 +82,41 @@ def ensure_user_ssh_key(config: Config) -> None:
     Every guest kind (MicroVM, native container, nested container)
     authenticates with ``~/.ssh/tartarus``. The matching public key is baked
     into guest builds (``base.nix``), so it must exist before a guest is built.
+
+    The key and its ``.pub`` live in the user's ``~/.ssh``, outside the CA
+    trees, so they are adopted here: ``sudo tartarus ...`` would otherwise
+    leave them ``root:root`` and the unprivileged ``chmod`` below (or ssh
+    itself) would fail on the next run.
     """
+    key = user_ssh_key(config)
+    pub = key.parent / f"{key.name}.pub"
+    privilege.adopt_artifacts(key, pub)
     host = socket.gethostname()
-    _ensure_client_key(
-        config, user_ssh_key(config), f"tartarus-{config.user}@{host}", "tartarus"
-    )
+    _ensure_client_key(config, key, f"tartarus-{config.user}@{host}", "tartarus")
+    privilege.adopt_artifacts(key, pub)
 
 
 def ensure_known_hosts_trs(config: Config, ca_pub: Path) -> None:
     """Trust the tartarus CA for ``*.trs`` in ``~/.ssh/known_hosts_trs``.
 
     Idempotent -- the file is rewritten only when its content changes.
+    Adopted first and last for the same reason as :func:`ensure_user_ssh_key`:
+    a root-owned file left by ``sudo tartarus ...`` cannot be rewritten by the
+    invoking user. The first pass runs before the ``ca_pub`` early return, so a
+    missing CA still repairs a root-owned ``known_hosts_trs``.
     """
+    target = known_hosts_trs(config)
+    privilege.adopt_artifacts(target)
     if not ca_pub.exists():
         return
 
     pubkey = ca_pub.read_text().strip()
     content = f"@cert-authority *.trs {pubkey}\n"
-    target = known_hosts_trs(config)
 
     if not target.exists() or target.read_text() != content:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
+    privilege.adopt_artifacts(target)
 
 
 def pid_alive(pidfile: Path) -> bool:

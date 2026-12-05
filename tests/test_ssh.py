@@ -246,3 +246,130 @@ def test_config_rejects_invalid_ssh_retry_settings(monkeypatch, tmp_path, extra:
 
     with pytest.raises(TartarusError):
         load_config()
+
+
+# --- ownership of the user's own key material -----------------------------
+
+
+def _sudoed(monkeypatch, uid: int = 4242, gid: int = 4343) -> None:
+    """Pretend ``uid``/``gid`` ran this process through ``sudo``."""
+    from tartarus import privilege
+
+    monkeypatch.setattr(privilege, "is_sudoed", lambda: True)
+    monkeypatch.setattr(privilege, "is_root", lambda: True)
+    monkeypatch.setattr(
+        privilege,
+        "invoking_user",
+        lambda: privilege.InvokingUser(
+            uid=uid, gid=gid, name="user", home=Path("/home/user"), groups=[gid]
+        ),
+    )
+
+
+def _pretend_root_owned(monkeypatch) -> None:
+    """Report every entry as ``root:root``, the bug's precondition.
+
+    The suite runs unprivileged and cannot create root-owned files, so wrapping
+    ``lstat`` makes a temporary tree look as ``sudo tartarus ...`` left it.
+    """
+    import os
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        status = real_lstat(path, *args, **kwargs)
+        return os.stat_result(
+            (
+                status.st_mode,
+                status.st_ino,
+                status.st_dev,
+                status.st_nlink,
+                0,
+                0,
+                status.st_size,
+                status.st_atime,
+                status.st_mtime,
+                status.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+
+def test_ensure_user_ssh_key_adopts_a_preexisting_root_owned_key(monkeypatch, tmp_path):
+    """A key left ``root:root`` by ``sudo tartarus ...`` is handed back first."""
+    import os
+
+    _sudoed(monkeypatch)
+    _pretend_root_owned(monkeypatch)
+    config = make_config(tmp_path)
+    key = ssh.user_ssh_key(config)
+    key.parent.mkdir(parents=True)
+    key.write_text("pre-existing key")
+    chowned: list = []
+    monkeypatch.setattr(
+        os, "chown", lambda path, uid, gid, **kwargs: chowned.append((str(path), uid, gid))
+    )
+
+    ssh.ensure_user_ssh_key(config)
+
+    assert (str(key), 4242, 4343) in chowned
+
+
+def test_ensure_user_ssh_key_adopts_a_key_it_just_created(monkeypatch, tmp_path):
+    """A newly generated key is adopted after generation, not before."""
+    import os
+
+    _sudoed(monkeypatch)
+    _pretend_root_owned(monkeypatch)
+    config = make_config(tmp_path)
+    key = ssh.user_ssh_key(config)
+    events: list = []
+
+    def fake_run_quiet(command, check):
+        key.parent.mkdir(parents=True, exist_ok=True)
+        key.write_text("new key")
+        key.with_name(f"{key.name}.pub").write_text("new pub")
+        events.append(("create", str(key)))
+
+    monkeypatch.setattr(ssh, "run_quiet", fake_run_quiet)
+    monkeypatch.setattr(
+        os, "chown", lambda path, uid, gid, **kwargs: events.append(("chown", str(path), uid, gid))
+    )
+
+    ssh.ensure_user_ssh_key(config)
+
+    chowns = [index for index, event in enumerate(events) if event[:2] == ("chown", str(key))]
+    creates = [index for index, event in enumerate(events) if event[:2] == ("create", str(key))]
+    assert creates and chowns
+    # Nothing existed before generation, so every chown lands after it: that is
+    # the end-of-function pass adopting the files this call just created.
+    assert min(chowns) > max(creates)
+    assert events[chowns[-1]][2:] == (4242, 4343)
+    pub = key.with_name(f"{key.name}.pub")
+    assert (f"chown", str(pub), 4242, 4343) in [tuple(event) for event in events]
+
+
+def test_ensure_known_hosts_trs_adopts_the_target(monkeypatch, tmp_path):
+    """``known_hosts_trs`` is adopted first and last, even when it is rewritten."""
+    import os
+
+    _sudoed(monkeypatch)
+    _pretend_root_owned(monkeypatch)
+    config = make_config(tmp_path)
+    ca_pub = tmp_path / "ca" / "tartarus.pub"
+    ca_pub.parent.mkdir(parents=True)
+    ca_pub.write_text("ssh-ed25519 AAAA\n")
+    target = ssh.known_hosts_trs(config)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("stale content\n")
+    chowned: list = []
+    monkeypatch.setattr(
+        os, "chown", lambda path, uid, gid, **kwargs: chowned.append((str(path), uid, gid))
+    )
+
+    ssh.ensure_known_hosts_trs(config, ca_pub)
+
+    assert chowned == [(str(target), 4242, 4343), (str(target), 4242, 4343)]
+    assert target.read_text() == "@cert-authority *.trs ssh-ed25519 AAAA\n"
+
