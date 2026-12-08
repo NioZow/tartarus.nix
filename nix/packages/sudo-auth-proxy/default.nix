@@ -29,7 +29,7 @@
       name = "sudo-auth-proxy";
       runtimeInputs =
         [pythonEnv]
-        ++ lib.optionals (!pkgs.stdenv.isDarwin) [
+        ++ lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [
           # zenity is the Linux dialog; macOS uses swiftDialog (not packaged
           # here) or osascript.
           pkgs.zenity

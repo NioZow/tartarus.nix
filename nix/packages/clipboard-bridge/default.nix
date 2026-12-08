@@ -26,7 +26,7 @@
       name = "clipboard-bridge";
       runtimeInputs =
         [pythonEnv]
-        ++ lib.optionals pkgs.stdenv.isLinux [pkgs.wl-clipboard];
+        ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.wl-clipboard];
       text = ''
         exec ${pythonEnv.interpreter} -P ${./clipboard-bridge.py} "$@"
       '';

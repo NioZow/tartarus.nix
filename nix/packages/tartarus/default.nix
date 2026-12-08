@@ -9,7 +9,7 @@
       pkgs.openssh
       pkgs.openssl
     ]
-    ++ lib.optionals pkgs.stdenv.isLinux [pkgs.util-linux]; # `sg` for the kvm-group re-exec
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.util-linux]; # `sg` for the kvm-group re-exec
 in
   pkgs.python314Packages.buildPythonApplication {
     pname = "tartarus";

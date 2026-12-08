@@ -11,7 +11,7 @@ pkgs.writeShellApplication {
   name = "tartarus-mount";
   runtimeInputs =
     [pkgs.python3 pkgs.coreutils]
-    ++ lib.optionals pkgs.stdenv.isLinux [pkgs.util-linux];
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.util-linux];
   text = ''
     exec ${pkgs.python3.interpreter} -P ${./tartarus-mount.py} "$@"
   '';

@@ -22,7 +22,7 @@
   }: let
     pythonEnv = pkgs.python3.withPackages (ps:
       [ps.cryptography]
-      ++ lib.optionals (!pkgs.stdenv.isDarwin) [
+      ++ lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [
         # D-Bus notifications and libvirt (dynamic VSOCK CID -> VM-name
         # resolution) are Linux-only.
         ps.dbus-python
@@ -33,7 +33,7 @@
       name = "ssh-agent-proxy";
       runtimeInputs =
         [pythonEnv]
-        ++ lib.optionals (!pkgs.stdenv.isDarwin) [pkgs.zenity];
+        ++ lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [pkgs.zenity];
       text = ''
         exec ${pythonEnv.interpreter} -P ${./ssh-agent-proxy.py} "$@"
       '';

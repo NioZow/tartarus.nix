@@ -162,7 +162,7 @@
   mintService = homeManager:
     inputs.nix-service.lib.mkService {
       inherit lib;
-      isDarwin = guestPkgs.stdenv.isDarwin;
+      isDarwin = guestPkgs.stdenv.hostPlatform.isDarwin;
       username = "user";
       inherit homeManager;
     };
