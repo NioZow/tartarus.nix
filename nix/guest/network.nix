@@ -12,11 +12,13 @@
 in {
   networking.hostName = lib.mkDefault g.name;
 
-  # Guests resolve against the host, which is also the only DNS server they can
-  # reach (the internal host services use `*.trs`). systemd-resolved is not used.
-  # The host-side resolver may itself only speak DNS-over-TLS and cannot fall
-  # back to plain DNS, so 1.1.1.1 is listed second: glibc advances to it after a
-  # SERVFAIL or a timeout, which keeps guests resolving where TCP 853 is blocked.
+  # Guests resolve against the host as the primary resolver, which forwards to
+  # the resolver guest. systemd-resolved is not used. That resolver may itself
+  # only speak DNS-over-TLS and cannot fall back to plain DNS, so 1.1.1.1 is
+  # listed second as the plain-53 fallback, used when TCP 853 to the resolver
+  # guest is blocked, for example by a campus firewall: glibc tries it after a
+  # SERVFAIL or a timeout. A guest without internet egress cannot use the
+  # 1.1.1.1 entry and simply sees that fallback attempt fail.
   services.resolved.enable = false;
   networking.nameservers = [p.gateway "1.1.1.1"];
   networking.search = ["trs"];
