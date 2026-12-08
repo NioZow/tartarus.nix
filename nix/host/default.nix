@@ -94,11 +94,13 @@
       }
       {
         assertion =
-          guest.kind == "container"
+          guest.kind
+          == "container"
           || (
             # Read the guest *definition*: the derived instance record `guest`
             # does not carry the container passthroughs.
-            config.tartarus.guests.${name}.container.allowedDevices == []
+            config.tartarus.guests.${name}.container.allowedDevices
+            == []
             && config.tartarus.guests.${name}.container.additionalCapabilities == []
             && !config.tartarus.guests.${name}.container.enableTun
             && config.tartarus.guests.${name}.container.extraFlags == []
@@ -107,15 +109,18 @@
       }
       {
         assertion =
-          guest.kind != "container"
+          guest.kind
+          != "container"
           || all (f: !(any (p: hasPrefix p f) reservedContainerFlags)) config.tartarus.guests.${name}.container.extraFlags;
         message = "tartarus: guest '${name}' passes a reserved flag in `container.extraFlags` (one of ${concatMapStringsSep ", " (p: "`${p}`") reservedContainerFlags}); `extraFlags` may not override flags the engine derives (user namespace, binds, capabilities, private network).";
       }
       {
         assertion =
-          guest.kind != "container"
+          guest.kind
+          != "container"
           || (
-            config.tartarus.guests.${name}.container.allowedDevices == []
+            config.tartarus.guests.${name}.container.allowedDevices
+            == []
             && config.tartarus.guests.${name}.container.additionalCapabilities == []
             && !config.tartarus.guests.${name}.container.enableTun
           )
@@ -258,6 +263,40 @@
     ])
     guests);
 
+  # ==== guest role assertions ===========================================
+  # Any declared `role` claims something about what the guest is for, so the
+  # guest must be enabled: config.toml lists enabled guests alone, so a disabled
+  # guest is invisible to the CLI and its role would silently do nothing.
+  #
+  # The check reads `config.tartarus.guests` directly, not the plain `guests`
+  # map below it, because `guests` holds enabled guests only -- reading it would
+  # make a disabled guest with a role unrepresentable and the assertion dead.
+  # The template-only rules that follow keep reading the enabled `guests` view,
+  # since a disabled guest never starts anyway.
+  roleAssertions =
+    (concatLists (mapAttrsToList (name: guest: let
+        hasRole = guest.role != null;
+      in [
+        {
+          assertion = !hasRole || guest.enable;
+          message = "tartarus: guest '${name}': role = \"${toString guest.role}\" requires enable = true; a guest with a role must be enabled, or its role has no effect.";
+        }
+      ])
+      config.tartarus.guests))
+    ++ (concatLists (mapAttrsToList (name: guest: let
+        isTemplate = guest.role == "template";
+      in [
+        {
+          assertion = !isTemplate || !guest.autostart;
+          message = "tartarus: guest '${name}': role = \"template\" cannot set autostart = true; a template is never started.";
+        }
+        {
+          assertion = !isTemplate || guest.requires == [];
+          message = "tartarus: guest '${name}': role = \"template\" cannot declare requires; dependencies belong to the guest that starts.";
+        }
+      ])
+      guests));
+
   # The host-wide `tartarus.containers.containerHost` must name a valid
   # container host, so a typo surfaces as an evaluation error rather than every
   # container silently falling back to native (Linux) or failing the Darwin
@@ -287,6 +326,7 @@
     ++ mkIdAssertions "vm"
     ++ mkIdAssertions "container"
     ++ containerHostAssertions
+    ++ roleAssertions
     ++ [containerHostDefaultAssertion];
 in {
   imports =

@@ -850,6 +850,42 @@
     };
   };
 
+  # A guest that declares a `role` must be enabled: config.toml lists enabled
+  # guests alone, so a disabled guest's role would silently do nothing. These
+  # two hosts prove the assertion reads the full guest set, not the enabled one.
+  hostRoleDisabledService = mkHost {
+    guests = {
+      svc = {
+        enable = false;
+        kind = "container";
+        id = 12;
+        role = "service";
+      };
+    };
+  };
+  hostRoleDisabledTemplate = mkHost {
+    guests = {
+      tmpl = {
+        enable = false;
+        kind = "vm";
+        id = 3;
+        role = "template";
+      };
+    };
+  };
+  # The same service enabled must evaluate cleanly, so the assertion is not
+  # simply rejecting every service.
+  hostRoleEnabledService = mkHost {
+    guests = {
+      svc = {
+        enable = true;
+        kind = "container";
+        id = 12;
+        role = "service";
+      };
+    };
+  };
+
   # requires tests
   hostRequiresMissing = mkHost {
     guests = {
@@ -2877,6 +2913,14 @@ in {
       T (!assertionsPass hostRequiresMissing) "requires naming a disabled/missing guest was accepted";
     "assertions/requires-cycle-rejected" =
       T (!assertionsPass hostRequiresCycle) "requires cycle was accepted";
+
+    # ---- guest role: a role requires an enabled guest -------------------
+    "assertions/role-disabled-service-rejected" =
+      T (!assertionsPass hostRoleDisabledService) "a disabled service guest was accepted";
+    "assertions/role-disabled-template-rejected" =
+      T (!assertionsPass hostRoleDisabledTemplate) "a disabled template guest was accepted";
+    "assertions/role-enabled-service-ok" =
+      T (assertionsPass hostRoleEnabledService) "a valid enabled service guest was rejected";
 
     # ---- container-host pointer + resource ceilings ---------------------
     "assertions/darwin-container-needs-host-rejected" =
