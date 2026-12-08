@@ -104,6 +104,7 @@
     shared_folder = ${tBool g.sharedFolder}
     ${optionalString (g.kind == "vm") "container_host = ${tBool g.containerHost}"}
     ${optionalString (g.host != null) "host = ${tStr g.host}"}
+    ${optionalString ((g.role or null) != null) "role = ${tStr g.role}"}
     requires = ${tArr g.requires}
     ${optionalString ((g.relays or []) != []) (concatStringsSep "" (map relayBlock g.relays))}proxy = ${tInline {
       enable = tBool g.proxy.enable;

@@ -116,6 +116,36 @@ _INSTANCE_RE = re.compile(r"^(.+)-(\d+)$")
 DEFAULT_SSH_RETRIES = 5
 DEFAULT_SSH_RETRY_DELAY = 2.0
 
+# The values `tartarus.guests.<name>.role` may take in `config.toml`. `None`
+# (an absent key) is the ordinary guest and is deliberately not listed: there
+# is no "normal" spelling to accept.
+GUEST_ROLES = ("template", "service")
+
+# Commands that act on a guest directly, without deriving a new one from it.
+# A `role = "template"` guest refuses these: it exists only as a spawn source.
+# `spawn`/`new` are the mirror case for `role = "service"`; see `refuse_role`.
+DIRECT_RUN_COMMANDS = (
+    "start",
+    "build",
+    "ssh",
+    "logs",
+    "restart",
+    "stop",
+    "destroy",
+    "ip",
+    "cid",
+    "proxy",
+    "proxy-ip",
+    "mount",
+    "unmount",
+    "mounts",
+)
+
+# Commands that derive a new instance from a guest. The `new` alias is absent
+# on purpose: the CLI folds it into `spawn` (`cli.normalize_command`) before any
+# guard runs, so `spawn` is the only name this set ever sees.
+SPAWN_COMMANDS = ("spawn",)
+
 
 @dataclass(frozen=True)
 class GuestProxy:
@@ -156,6 +186,9 @@ class Guest:
     # inside; `None` means a native host-kernel container. Absent from old
     # config files -> None.
     host: str | None = None
+    # "template" (spawn source only), "service" (long-lived, not spawnable) or
+    # None (ordinary). Absent from old config files -> None.
+    role: str | None = None
 
 
 @dataclass
@@ -294,6 +327,68 @@ class Config:
     def shared_dir(self, name: str) -> Path:
         """Per-instance host directory mounted at ``~/shared`` in the guest."""
         return self.home_dir / "shared" / name
+
+
+def _spawnable_names(config: Config, guest: Guest, *, exclude_self: bool) -> list[str]:
+    """Enabled guests of ``guest``'s kind that ``spawn`` would accept.
+
+    These are the alternative names a refusal offers, so the message always
+    names something that actually works on this host: an ordinary guest (role
+    ``None``) of the same kind. ``exclude_self`` drops the refused guest from
+    its own list, which only matters for the template case (a template is
+    never itself spawnable, but the exclusion keeps the hint honest if the
+    rules ever diverge).
+    """
+    return [
+        candidate.name
+        for candidate in config.enabled_guests
+        if candidate.role is None
+        and candidate.kind == guest.kind
+        and not (exclude_self and candidate.name == guest.name)
+    ]
+
+
+def refuse_role(config: Config, guest: Guest, command: str) -> None:
+    """Refuse ``command`` when the guest's ``role`` forbids it.
+
+    ``role`` expresses *what a guest is for*; the two values are refusals of
+    opposite halves of the lifecycle:
+
+    - ``"template"`` is a spawn source only. A direct-run command (``start``,
+      ``ssh``, ...) is refused, and the hint names the guests that can be
+      spawned from it.
+    - ``"service"`` is a long-lived singleton owning a fixed resource. Spawning
+      from it is refused, and the hint names the guests that can be spawned.
+    - ``None`` (or any other command) is left untouched, so an unannotated
+      guest behaves exactly as before.
+
+    There is deliberately no ``force`` parameter: the refusal is a policy, not
+    a default, and an escape hatch could not be added without changing every
+    call site. Raises :class:`~tartarus.errors.TartarusError` so the CLI
+    renders a single message and exits non-zero.
+    """
+    if guest.role == "template" and command in DIRECT_RUN_COMMANDS:
+        spawnable = _spawnable_names(config, guest, exclude_self=True)
+        if spawnable:
+            alternatives = "spawnable instead: " + ", ".join(spawnable)
+        else:
+            alternatives = "no guest of this kind is currently spawnable"
+        raise TartarusError(
+            f"'{guest.name}' is a template and exists only to be spawned from, so "
+            f"`{command}` is not allowed on it; {alternatives}."
+        )
+
+    if guest.role == "service" and command in SPAWN_COMMANDS:
+        spawnable = _spawnable_names(config, guest, exclude_self=False)
+        if spawnable:
+            alternatives = "spawn from one of: " + ", ".join(spawnable)
+        else:
+            alternatives = "enable an ordinary guest to spawn from"
+        raise TartarusError(
+            f"'{guest.name}' is a long-lived service on this host and cannot be "
+            f"spawned from (a second copy would fight it for the same "
+            f"resources); {alternatives}."
+        )
 
 
 def _as_bool(value: Any, field_name: str = "") -> bool:
@@ -449,6 +544,14 @@ def _parse_guests(raw: Any) -> list[Guest]:
         if kind not in ("vm", "container"):
             raise TartarusError(f"guest '{name}': `kind` must be \"vm\" or \"container\", got {kind!r}")
 
+        # Additive optional key (structurally still schema 2): absent means an
+        # ordinary guest, so an older config file keeps working unchanged.
+        role = item.get("role")
+        if role is not None and role not in GUEST_ROLES:
+            raise TartarusError(
+                f"guest '{name}': `role` must be \"template\", \"service\" or null, got {role!r}"
+            )
+
         guest_id = item.get("id")
         if guest_id is not None:
             if isinstance(guest_id, bool) or not isinstance(guest_id, int) or guest_id <= 0:
@@ -516,6 +619,7 @@ def _parse_guests(raw: Any) -> list[Guest]:
                     item.get("container_host", False), f"guest '{name}'.container_host"
                 ),
                 host=host,
+                role=role,
             )
         )
     return guests

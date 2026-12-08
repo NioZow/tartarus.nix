@@ -196,7 +196,7 @@ in {
   };
 
   options.tartarus.guests = mkOption {
-    type = types.attrsOf (types.submodule ({config, ...}: {
+    type = types.attrsOf (types.submodule ({name, config, ...}: {
       options = {
         enable = mkEnableOption "this tartarus guest";
 
@@ -213,6 +213,27 @@ in {
             Pin this guest to `kind = "vm"`. Declared next to the guest content
             (e.g. because it needs its own kernel, such as Docker), it fails
             evaluation if the guest is ever switched to a `kind = "container"`.
+          '';
+        };
+
+        role = mkOption {
+          type = types.nullOr (types.enum ["template" "service"]);
+          default = null;
+          description = ''
+            What this guest is for. `null` (the default) means an ordinary guest
+            that may be started and spawned from freely.
+
+            `"template"` marks a spawn source only: `start` and `ssh` refuse it,
+            while `spawn`/`new` read it. It must be enabled (a disabled template
+            is invisible to the CLI) and cannot `autostart` or declare
+            `requires`, both of which only matter to a guest that starts.
+
+            `"service"` marks a long-lived singleton that owns a fixed resource
+            (a port, the host resolver). `spawn`/`new` refuse it; `start` and
+            `ssh` are unaffected.
+
+            The CLI refuses the disallowed command with a non-zero exit, and
+            there is deliberately no override flag.
           '';
         };
 

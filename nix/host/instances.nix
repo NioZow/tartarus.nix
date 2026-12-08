@@ -106,6 +106,8 @@
     kind = g.kind;
     enable = g.enable;
     vmOnly = g.vmOnly or false;
+    # `null` for an ordinary guest; see `tartarus.guests.<name>.role`.
+    role = g.role or null;
     id =
       if g.kind == "vm"
       then vmIds.${name}

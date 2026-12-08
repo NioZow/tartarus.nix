@@ -6,7 +6,7 @@ import argparse
 from typing import Sequence
 
 from . import ca, ctn, listing, mounts, privilege, vm
-from .config import Config, load_config
+from .config import Config, load_config, refuse_role
 from .ctn import CTN_CONF_DIR
 from .errors import TartarusError
 from .nix import flake
@@ -101,7 +101,11 @@ def add_command_parser(sub: argparse._SubParsersAction) -> None:
         help="rebuild from the current flake instead of reusing the existing build",
     )
 
-    p = sub.add_parser("spawn", help="start an additional, independent instance of a template")
+    p = sub.add_parser(
+        "spawn",
+        aliases=["new"],
+        help="start an additional, independent instance of a template (alias: new)",
+    )
     p.add_argument("template", help="template to spawn a new instance of")
     p.add_argument("--name", help="use this exact instance name instead of auto-numbering <template>-<N>")
     p.add_argument(
@@ -361,15 +365,23 @@ def guard_guest(config: Config, args: argparse.Namespace) -> None:
     A name the registry knows as an instance is exempt: such a guest was never
     declared in ``config.toml``, so ``require_guest`` would tell the user to
     enable a guest that ``spawn`` created on purpose.
+
+    The guest's ``role`` is then checked against the command, so every
+    guest-bearing command inherits the same refusal (a template cannot be
+    started, a service cannot be spawned).
     """
     name = getattr(args, "template", None) or getattr(args, "name", None)
     if name:
         # The registry is authoritative for an instance: it was never declared in
         # the user's configuration, so `require_guest` would refuse a name that
-        # `spawn` (or a failed `spawn`) legitimately left behind.
+        # `spawn` (or a failed `spawn`) legitimately left behind. Its role is
+        # inherited from the template that produced it, which the gate below
+        # deliberately does not re-check: a template's instance is exactly what
+        # `spawn` is for, and a service has no instance because `spawn` refuses.
         if getattr(args, "template", None) is None and ctn.instance_record(config, name) is not None:
             return
-        config.require_guest(name, "container" if args.container else "vm")
+        guest = config.require_guest(name, "container" if args.container else "vm")
+        refuse_role(config, guest, args.command)
 
 
 def normalize_command(args: argparse.Namespace) -> None:
@@ -382,6 +394,8 @@ def normalize_command(args: argparse.Namespace) -> None:
     """
     if args.command == "ls":
         args.command = "list"
+    elif args.command == "new":
+        args.command = "spawn"
 
 
 def _list_kind(args: argparse.Namespace) -> str | None:
