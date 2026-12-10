@@ -455,6 +455,18 @@ in {
           description = "Tartarus-owned guest/host service integrations.";
         };
 
+        allowTo = mkOption {
+          type = types.listOf shared.allowTo;
+          default = [];
+          description = ''
+            Guests this guest may reach despite the same-bridge drop, as
+            `{ to; port; protocol; }`. Rendered as a source-scoped `accept`
+            ahead of `drop-<kind>-to-<kind>`, so it grants the port to this
+            guest only. Prefer it over `relays` when a peer, not the host,
+            needs the port.
+          '';
+        };
+
         vm = mkOption {
           type = shared.vmExtras;
           default = {};

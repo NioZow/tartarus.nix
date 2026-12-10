@@ -346,6 +346,29 @@
         concatMapStringsSep "\n" (e: "iifname \"${bridge}\" ip daddr ${e.targetIp} ${e.proto} dport ${toString e.targetPort} counter accept comment \"relay-${e.name}\"")
         relayEntries;
 
+      # Guest-to-guest allowances (`allowTo`). The same-bridge drop below is
+      # unconditional, so a peer this guest must reach needs an `accept` in
+      # this chain, ahead of it. Scoped on `ip saddr`, which is what a relay
+      # (matched on the destination only) cannot express.
+      allowToEntries = concatLists (
+        mapAttrsToList (
+          name: g:
+            map (a: {
+              inherit name;
+              srcIp = mkIP name;
+              dstIp = reachableIp guests.${a.to};
+              proto = a.protocol;
+              port = a.port;
+              to = a.to;
+            }) (g.allowTo or [])
+        )
+        enabledInst
+      );
+
+      allowToRules = concatMapStringsSep "\n" (
+        e: "iifname \"${bridge}\" ip saddr ${e.srcIp} ip daddr ${e.dstIp} ${e.proto} dport ${toString e.port} counter accept comment \"allow-${e.name}-to-${e.to}\""
+      ) allowToEntries;
+
       content = ''
         ${setSection}chain ${kind}_input {
           type filter hook input priority -10
@@ -372,6 +395,7 @@
           ct state established,related counter accept
           ${dnsForwardRules}
           ${proxyForwardRules}
+          ${allowToRules}
           ${relayForwardRules}
           iifname "${bridge}" oifname "${bridge}" counter drop comment "drop-${kind}-to-${kind}"
 

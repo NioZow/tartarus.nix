@@ -433,6 +433,31 @@ in {
     };
   };
 
+  # A guest-to-guest allowance. The declaring guest is the *source*: it may
+  # reach one port on the guest named by `to`. The host forward chain drops
+  # same-bridge guest-to-guest traffic (`drop-<kind>-to-<kind>`), so this
+  # renders an `accept` ahead of that drop. Unlike a `relay` -- which accepts
+  # the port for every peer on the bridge and additionally DNATs the gateway
+  # and the loopback -- the rule is scoped to the declaring guest's own source
+  # address, so it grants nothing to anybody else.
+  allowTo = types.submodule {
+    options = {
+      to = mkOption {
+        type = types.str;
+        description = "Name of the guest to reach.";
+      };
+      port = mkOption {
+        type = types.port;
+        description = "Destination port on `to`.";
+      };
+      protocol = mkOption {
+        type = types.enum ["tcp" "udp"];
+        default = "tcp";
+        description = "Transport protocol of the allowance.";
+      };
+    };
+  };
+
   firewall = types.submodule {
     options = {
       enable = mkOption {

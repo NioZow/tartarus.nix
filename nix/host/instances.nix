@@ -126,6 +126,9 @@
     hooks = g.hooks;
     shares = g.shares;
     relays = g.relays;
+    # Guest-to-guest allowances, so the host firewall can render them without
+    # forcing the `tartarus.guests` submodule.
+    allowTo = g.allowTo;
     requires = g.requires;
     host = g.host or null;
     # Raw per-guest value: `null` means "inherit
