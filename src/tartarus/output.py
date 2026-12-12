@@ -12,6 +12,8 @@ import re
 import sys
 from typing import NoReturn
 
+import tabulate as _tabulate
+
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
@@ -69,3 +71,22 @@ def print_table(headers: list[str], rows: list[list[str]]) -> None:
     print(fmt(headers))
     for row in rows:
         print(fmt(row))
+
+
+def print_grid(headers: list[str], rows: list[list[str]]) -> None:
+    """Print a boxed ``tabulate`` grid table.
+
+    Every cell is text: number parsing is off so ids such as a CID stay
+    left-aligned strings, and leading whitespace is preserved so a tree
+    listing keeps its indentation. ``tabulate`` measures cells without ANSI
+    escapes, so colored status words keep the columns aligned.
+    """
+    print(
+        _tabulate.tabulate(
+            rows,
+            headers=headers,
+            tablefmt="grid",
+            disable_numparse=True,
+            preserve_whitespace=True,
+        )
+    )

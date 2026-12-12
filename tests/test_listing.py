@@ -109,16 +109,18 @@ def test_action_list_table_shows_both_kinds(stub_collect, capsys):
     assert "KIND" in out and "HOST" in out
     assert "ch" in out and "container host" in out
     assert "inner" in out and "box" in out
+    assert out.startswith("+-")
 
 
 def test_action_list_tree_indents_children(stub_collect, capsys):
     stub_collect()
     listing.action_list(make_config(CH, INNER, BOX), json_output=False, tree=True)
     lines = capsys.readouterr().out.splitlines()
-    ch = next(line for line in lines if line.startswith("ch "))
-    inner = next(line for line in lines if "inner" in line)
-    assert inner.startswith("  inner")
-    assert ch.startswith("ch ")
+    # Grid rows read `| <name> | ...`: the first cell keeps the tree indent.
+    first_cells = [line.split("|")[1] for line in lines if line.startswith("|")]
+    # One space of grid padding, then the name: roots flush, children indented.
+    assert any(cell.startswith(" ch ") for cell in first_cells)
+    assert any(cell.startswith("   inner") for cell in first_cells)
 
 
 def test_action_list_json_includes_kind(stub_collect, capsys):

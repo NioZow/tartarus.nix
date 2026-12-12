@@ -27,7 +27,7 @@ in
     };
 
     build-system = [pkgs.python314Packages.hatchling];
-    dependencies = [];
+    dependencies = [pkgs.python314Packages.tabulate];
 
     # Fail the build if a module is missing from the packaged source (e.g. a new
     # file left untracked, which Nix flakes do not see). `tartarus.cli` imports
@@ -36,8 +36,8 @@ in
 
     nativeBuildInputs = [pkgs.makeWrapper];
 
-    # No runtime Python dependencies (stdlib only); the external tools the CLI
-    # shells out to are pinned on PATH instead.
+    # The only runtime Python dependency is `tabulate` (`tartarus list`); the
+    # external tools the CLI shells out to are pinned on PATH instead.
     postFixup = ''
       wrapProgram $out/bin/tartarus \
         --prefix PATH : ${lib.makeBinPath runtimeInputs}

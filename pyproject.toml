@@ -5,7 +5,7 @@ description = "Ad-hoc MicroVMs and containers, driven from the user's own flake"
 readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["tabulate"]
 
 [project.scripts]
 tartarus = "tartarus.cli:main"

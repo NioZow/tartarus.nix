@@ -160,7 +160,7 @@ def test_null_role_entry_renders_as_before(capsys, monkeypatch):
     lines = capsys.readouterr().out.splitlines()
     # Scope both checks to this guest's own row: a whole-table scan would break
     # on any "(" elsewhere in the table (a future DETAIL column, a port range).
-    plain = next(line for line in lines if line.startswith("plain "))
+    plain = next(line for line in lines if line.startswith("| plain "))
     assert "template" in plain
     assert "(" not in plain
 
@@ -227,8 +227,8 @@ def test_list_marks_roles_in_the_type_column(monkeypatch, capsys):
     listing.action_list(make_config(BASE, LITELLM), json_output=False)
 
     lines = capsys.readouterr().out.splitlines()
-    base = next(line for line in lines if line.startswith("base "))
-    litellm = next(line for line in lines if line.startswith("litellm "))
+    base = next(line for line in lines if line.startswith("| base "))
+    litellm = next(line for line in lines if line.startswith("| litellm "))
     assert "template (template)" in base
     assert "template (service)" in litellm
 

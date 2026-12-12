@@ -13,7 +13,7 @@ import json
 from . import ctn, vm
 from .config import Config
 from .nix import flake
-from .output import print_table
+from .output import print_grid
 
 
 def collect(config: Config, kind: str | None = None) -> list[dict]:
@@ -135,4 +135,4 @@ def action_list(
         print("No guests defined.")
         return
 
-    print_table(_HEADERS, _rows(entries, tree))
+    print_grid(_HEADERS, _rows(entries, tree))
