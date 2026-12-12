@@ -374,6 +374,11 @@
     autostart = cfg.autostart or false;
     firewall = cfg.firewall or {};
     systemConfig = cfg.systemConfig or {};
+    # Structured, option-declaring content for the guest (host option
+    # `tartarus.guests.<name>.guestConfig`). Carried into the guest's module tree
+    # by guest/default.nix, which installs its declarations and merges it into
+    # `imports`; left raw so the guest body owns the interpretation.
+    guestConfig = cfg.guestConfig or {};
     userConfig = cfg.userConfig or {};
 
     inherit services vm;

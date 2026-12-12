@@ -32,6 +32,18 @@
   x509 = "/etc/tartarus/x509";
   user = g.user.name;
 
+  # Structured content the host supplies for this guest (see
+  # tartarus.guests.<name>.guestConfig). It is an ordinary module that sets the
+  # values of the options declared in ./guest-config.nix, so it simply joins
+  # `imports` and the option system merges it with everything else.
+  #
+  # It is a separate option from `systemConfig` because `systemConfig` is
+  # composed as a *single* element of this module's `imports` list: a host that
+  # defines it replaces the guest body rather than merging into it. Keeping host
+  # data in its own option is what lets a host hand the resolver its `.trs`
+  # peers while the body keeps its own `systemConfig` untouched.
+  guestConfig = g.guestConfig or {};
+
   # Per-guest sudo-auth-proxy transport marker (audit A1). `unix` selects the
   # host→guest SSH-forwarded Unix socket instead of the callback transports.
   # Since mTLS is the only authentication mechanism left (doc §7), the `unix`
@@ -104,6 +116,14 @@ in {
     ++ optional (g.isVm && !p.isDarwin) ./runtime-mounts.nix
     ++ optional (g.proxy.enable || (g.proxy.isProxyHost or false)) ./proxy.nix
     ++ [sudoAuthProxy.nixosModule]
+    ++ [
+      # The guest-side `tartarus.guest.*` namespace, then the host's structured
+      # content for it (from `tartarus.guests.<name>.guestConfig`). That body is
+      # an ordinary module setting those options' values, so a host never has to
+      # replace the guest's own `systemConfig` to hand it data.
+      ./guest-config.nix
+      guestConfig
+    ]
     ++ [g.systemConfig];
 
   config = mkMerge [

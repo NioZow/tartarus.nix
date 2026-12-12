@@ -196,7 +196,11 @@ in {
   };
 
   options.tartarus.guests = mkOption {
-    type = types.attrsOf (types.submodule ({name, config, ...}: {
+    type = types.attrsOf (types.submodule ({
+      name,
+      config,
+      ...
+    }: {
       options = {
         enable = mkEnableOption "this tartarus guest";
 
@@ -505,6 +509,34 @@ in {
           type = types.unspecified;
           default = {};
           description = "User-defined NixOS configuration for this guest (packages, secrets, overlays, ...).";
+        };
+
+        guestConfig = mkOption {
+          type = types.unspecified;
+          default = {};
+          description = ''
+            Structured guest content: a NixOS module that *declares*
+            `tartarus.guest.*` options (installed into the guest's own
+            `options` path, see nix/guest/default.nix) rather than defining
+            them.
+
+            Deliberately separate from `systemConfig`. `systemConfig` is
+            `types.unspecified` and composed as a single entry of the guest's
+            `imports` list, so a host that must hand the guest build-time data
+            cannot merge an extra definition into the guest module's own
+            `systemConfig` without replacing it wholesale -- and with it the
+            whole guest body it depends on. `guestConfig` is merged with the
+            guest module's definition instead: the bodies of both must satisfy
+            `mkMerge body = body` (asserted during evaluation), so the body
+            keeps its `lib.mkDefault systemConfig` and the options it reads
+            still see the values set here.
+
+            This is what makes a guest a plain-data surface: a guest module
+            declares `options.tartarus.guest.extraTrsHosts`, and a host that
+            must hand the resolver its `.trs` peers writes
+            `guestConfig.extraTrsHosts = {...}` without re-importing the
+            resolver body.
+          '';
         };
 
         userConfig = mkOption {
